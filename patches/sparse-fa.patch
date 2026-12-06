@@ -1,0 +1,85 @@
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index f0b5442..36223e0 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -9574,22 +9574,6 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
+     const ggml_type k_type_eff = (use_dequant_kv && !kv_raw_strided) ? GGML_TYPE_F16 : k->type;
+     const ggml_type v_type_eff = (use_dequant_kv && !kv_raw_strided) ? GGML_TYPE_F16 : v->type;
+ 
+-    // N=32 avoids the cm1 prefill block_rows doubling
+-    vk_fa_tuning_params tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, 32, KV, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows);
+-    const uint32_t max_gqa = std::min(tuning_params.block_rows, 32u);
+-
+-    if (N <= 8 && qk_ratio > 1 && qk_ratio <= max_gqa &&
+-        qk_ratio * nek2 == neq2 && nek2 == nev2 && nem2 <= 1) {
+-        // grouped query attention - make the N dimension equal to gqa_ratio, reduce
+-        // workgroups proportionally in y dimension. The shader will detect gqa_ratio > 1
+-        // and change addressing calculations to index Q's dimension 2.
+-        gqa_ratio = qk_ratio;
+-        N = gqa_ratio;
+-        workgroups_y /= gqa_ratio;
+-    }
+-
+-    tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, N, KV, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows);
+-
+     float scale         = 1.0f;
+     float max_bias      = 0.0f;
+     float logit_softcap = 0.0f;
+@@ -9606,19 +9590,49 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
+     const int32_t n_kv_max = mask ? ggml_get_op_params_i32(dst, 4) : 0;
+     static const bool disable_sparse = getenv("GGML_VK_FA_SPARSE_DISABLE") != nullptr;
+     const bool kv_f16 = k_type_eff == GGML_TYPE_F16 && v_type_eff == GGML_TYPE_F16;
+-    // cm2 dense is fast, so it needs a larger reduction to win.
+-    // With quantized K/V, sparse only breaks even around 16x (measured on RDNA3/RDNA4).
+-    const int64_t min_ratio = tuning_params.path == FA_COOPMAT2 ? 4 : (kv_f16 ? 2 : 16);
+     // coopmat2 vector decode requires 8B strides.
+     auto sparse_gather_aligned = [](const ggml_tensor * t) {
+         return (t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_BF16) ||
+                (t->nb[1] | t->nb[2] | t->nb[3]) % (4 * sizeof(ggml_fp16_t)) == 0;
+     };
+-    const bool use_sparse = !kv_rows && !disable_sparse && n_kv_max > 0 && mask &&
+-                            max_bias == 0.0f && logit_softcap == 0.0f &&
+-                            (tuning_params.path != FA_COOPMAT2 || (sparse_gather_aligned(k) && sparse_gather_aligned(v))) &&
+-                            nem0 == KV &&
+-                            (int64_t)KV >= std::max<int64_t>(4096, min_ratio * (int64_t)n_kv_max) &&
++
++    // N=32 avoids the cm1 prefill block_rows doubling
++    vk_fa_tuning_params tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, 32, KV, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows);
++    const uint32_t max_gqa = std::min(tuning_params.block_rows, 32u);
++
++    auto sparse_eligible = [&](const vk_fa_tuning_params & tp) {
++        // cm2 dense is fast, so it needs a larger reduction to win.
++        // With quantized K/V, decode sparse breaks even around 16x (RDNA3/4), while
++        // prefill (neq1 > 8) scans dense tiles otherwise and wins immediately at 2x.
++        const int64_t min_ratio = tp.path == FA_COOPMAT2 ? 4 : ((kv_f16 || neq1 > 8) ? 2 : 16);
++        const uint64_t idx_bytes = sizeof(int32_t) * (uint64_t)std::max(n_kv_max, 0) * nem1 * nem2 * nem3;
++        return !kv_rows && !disable_sparse && n_kv_max > 0 && mask &&
++               max_bias == 0.0f && logit_softcap == 0.0f &&
++               (tp.path != FA_COOPMAT2 || (sparse_gather_aligned(k) && sparse_gather_aligned(v))) &&
++               nem0 == KV && nem1 >= (uint32_t)neq1 &&
++               mask->type == GGML_TYPE_F16 &&
++               mask->nb[1] == (size_t)KV * sizeof(ggml_fp16_t) &&
++               (uint64_t)nem1 * KV <= UINT32_MAX &&
++               (int64_t)KV >= std::max<int64_t>(4096, min_ratio * (int64_t)n_kv_max) &&
++               idx_bytes <= ctx->device->properties.limits.maxStorageBufferRange &&
++               idx_bytes <= ctx->device->max_buffer_size &&
++               idx_bytes <= ctx->device->max_memory_allocation_size &&
++               nem1 <= ctx->device->properties.limits.maxComputeWorkGroupCount[0];
++    };
++
++    if ((N <= 8 || sparse_eligible(tuning_params)) && qk_ratio > 1 && qk_ratio <= max_gqa &&
++        qk_ratio * nek2 == neq2 && nek2 == nev2 && nem2 <= 1) {
++        // grouped query attention - make the N dimension equal to gqa_ratio, reduce
++        // workgroups proportionally in y dimension. The shader will detect gqa_ratio > 1
++        // and change addressing calculations to index Q's dimension 2.
++        gqa_ratio = qk_ratio;
++        N = gqa_ratio;
++        workgroups_y /= gqa_ratio;
++    }
++
++    tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, N, KV, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows);
++
++    const bool use_sparse = sparse_eligible(tuning_params) &&
+                             (gqa_ratio > 1 || (tuning_params.path == FA_SCALAR && N == 1));
+ 
+     // Intel Alchemist prefers more workgroups

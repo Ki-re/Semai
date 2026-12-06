@@ -1,0 +1,11 @@
+{
+ "name": "antigravity-r4-probe",
+ "kind": "cmd",
+ "args": [
+  "python",
+  "-u",
+  "C:/llm/builds/antigravity-hybrid/r4_probe.py"
+ ],
+ "timeout_s": 1800,
+ "note": "Round 4 VRAM and prefill probe on hybrid sparse-FA build: UD-IQ4_XS ub4096/3072/2560/b4096+ub2048 and Abliterated UD-Q4_K_M ub1024/512 + ncmoe 30-33 + cache-ram 0/2048."
+}

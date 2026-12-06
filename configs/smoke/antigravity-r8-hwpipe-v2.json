@@ -1,0 +1,10 @@
+{
+ "name": "antigravity-r8-hwpipe-v2",
+ "kind": "cmd",
+ "args": [
+  "python",
+  "C:/llm/builds/antigravity-hybrid/r8_hwpipe_probe.py"
+ ],
+ "timeout_s": 600,
+ "note": "Round 8 hwpipe V2 (down_exps isolation + double-hoist gate+up into DeltaNet/Attn body) vs stock best-r3 across exact 128..4096 tokens."
+}

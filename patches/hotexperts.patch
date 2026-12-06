@@ -1,0 +1,814 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 7b9db42..2c5dda1 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -2781,6 +2781,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.moe_cache_cpu_share = share;
+         }
+     ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE"));
++    add_opt(common_arg(
++        {"--hot-experts"}, "FNAME",
++        "path to JSON mapping layer index to hot expert IDs kept in VRAM (remaining cold experts stay in host RAM)",
++        [](common_params & params, const std::string & value) {
++            params.hot_experts_path = value;
++        }
++    ).set_env("LLAMA_ARG_HOT_EXPERTS"));
+     add_opt(common_arg(
+         {"-ncffn", "--n-cpu-ffn"}, "N",
+         "keep the dense FFN weights of the first N layers in the CPU\n"
+diff --git a/common/common.cpp b/common/common.cpp
+index 9ea6b51..59b0243 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1723,6 +1723,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+ 
+     mparams.progress_callback           = params.load_progress_callback;
+     mparams.progress_callback_user_data = params.load_progress_callback_user_data;
++    mparams.hot_experts_path            = params.hot_experts_path.empty() ? nullptr : params.hot_experts_path.c_str();
+     mparams.no_alloc                    = params.no_alloc;
+     mparams.load_mtp                    = params.load_mtp || std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+ 
+diff --git a/common/common.h b/common/common.h
+index e5f4fb2..ee6f2b8 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -619,6 +619,7 @@ struct common_params {
+ 
+     size_t moe_cache_size      = 0;    // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
+     float  moe_cache_cpu_share = 0.0f; // share of the MoE cache misses computed on the CPU instead of uploaded
++    std::string hot_experts_path;      // path to JSON file with per-layer hot expert IDs to keep in VRAM
+ 
+     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
+ 
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 2300e3b..0c9e19b 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -1888,6 +1888,35 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+                         }
+                     }
+                     pos = c_end + (int) shexp_idx.size();
++                } else {
++                    // Round 13: for hot/cold split MoE layers, GPU hot_moe + shexp already precede CPU cold_moe.
++                    // Start a GPU split at ffn_moe_hot_ids so prefetch_inputs overlaps hot_moe + shexp with CPU cold_moe.
++                    int hot_start = -1;
++                    int scan_lo = std::max(0, c_start - 96);
++                    for (int k = c_start - 1; k >= scan_lo; k--) {
++                        struct ggml_tensor * gn = graph->nodes[k];
++                        if (!ggml_is_view_op(gn->op) && tensor_backend_id(gn) != gpu_bid) {
++                            break;
++                        }
++                        if (strncmp(gn->name, "ffn_moe_hot_ids", 15) == 0) {
++                            hot_start = k;
++                            break;
++                        }
++                    }
++                    if (hot_start >= 0) {
++                        bool safe_split = true;
++                        for (int k = hot_start; k < c_start && safe_split; k++) {
++                            struct ggml_tensor * gn = graph->nodes[k];
++                            if (!ggml_is_view_op(gn->op)) {
++                                if (crossed_reads.count(gn) > 0 || crossed_reads.count(base_t(gn)) > 0) {
++                                    safe_split = false;
++                                }
++                            }
++                        }
++                        if (safe_split) {
++                            r9_split_before.insert(graph->nodes[hot_start]);
++                        }
++                    }
+                 }
+             }
+         }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec.comp
+index 0d5321f..a9a76e6 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec.comp
+@@ -142,6 +142,18 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
+     const uint tid = gl_LocalInvocationID.x;
+ 
+     get_offsets(a_offset, b_offset, d_offset);
++#ifdef MUL_MAT_ID
++    if (expert_skip) {
++        if (tid == 0) {
++            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
++                [[unroll]] for (uint n = 0; n < num_rows; ++n) {
++                    data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(0);
++                }
++            }
++        }
++        return;
++    }
++#endif
+     const bool is_aligned_nonquant =
+         p.batch_stride_b % 4 == 0 && p.ncols % 4 == 0 &&
+         a_offset % 4 == 0 && b_offset % 4 == 0 &&
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vecq.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vecq.comp
+index c18c0bf..53e873a 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vecq.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vecq.comp
+@@ -104,6 +104,18 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
+     const uint tid = gl_LocalInvocationID.x;
+ 
+     get_offsets(a_offset, b_offset, d_offset);
++#ifdef MUL_MAT_ID
++    if (expert_skip) {
++        if (tid == 0) {
++            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
++                [[unroll]] for (uint n = 0; n < num_rows; ++n) {
++                    data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(0);
++                }
++            }
++        }
++        return;
++    }
++#endif
+     a_offset *= QUANT_K / QUANT_K_Q8_1;
+     b_offset /= QUANT_K_Q8_1;
+ 
+diff --git a/include/llama.h b/include/llama.h
+index 9cc17a8..f877a61 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -358,6 +358,9 @@ extern "C" {
+         // override key-value pairs of the model meta data
+         const struct llama_model_kv_override * kv_overrides;
+ 
++        // path to JSON file mapping layer index -> list of hot expert IDs to keep in VRAM (NULL = disabled)
++        const char * hot_experts_path;
++
+         // Keep the booleans together to avoid misalignment during copy-by-value.
+         bool vocab_only;      // only load the vocabulary, no weights
+         bool check_tensors;   // validate model tensor data
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 54b30f8..a5e3884 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -2946,6 +2946,10 @@ uint32_t llama_context::graph_max_nodes() const {
+         res += 32u*model.hparams.n_layer_all;
+     }
+ 
++    if (model.has_hot_experts()) {
++        res += 48u*model.hparams.n_layer_all;
++    }
++
+     // a quantized KV cache may rotate Q and K (K cache) and V and the attention output (V cache) of each layer,
+     // 3 nodes per rotation plus the rotation matrices, which the per-tensor estimate above does not cover for
+     // models with few tensors per layer (e.g. fused QKV)
+@@ -3231,6 +3235,9 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+         for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
+             for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
+                 const int32_t id = st.ids_data[i1*ids->nb[1]/sizeof(int32_t) + i0*ids->nb[0]/sizeof(int32_t)];
++                if (id == -1) {
++                    continue;
++                }
+                 GGML_ASSERT(id >= 0 && id < n_expert);
+                 st.used[id] = true;
+             }
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 4de6e71..21b755d 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -27,11 +27,13 @@
+ 
+ #include <algorithm>
+ #include <cassert>
++#include <cctype>
+ #include <cfloat>
+ #include <cstdint>
+ #include <cstdlib>
+ #include <cstring>
+ #include <cmath>
++#include <fstream>
+ #include <functional>
+ #include <map>
+ #include <numeric>
+@@ -1481,6 +1483,30 @@ struct llama_model::impl {
+     bool has_tensor_overrides;
+ 
+     std::vector<float> tensor_split_owned;
++
++    // static hot-expert VRAM split (--hot-experts)
++    struct hot_layer_plan {
++        std::vector<int32_t> hot_ids;
++        std::vector<int32_t> cold_ids;
++        std::vector<int32_t> hot_map;  // [n_expert] -> hot slot or -1
++        std::vector<int32_t> cold_map; // [n_expert] -> cold slot or -1
++        ggml_tensor * hot_map_gpu  = nullptr;
++        ggml_tensor * cold_map_gpu = nullptr;
++        ggml_tensor * cold_map_cpu = nullptr;
++    };
++    struct split_expert_entry {
++        std::string   orig_name;
++        int           il   = -1;
++        ggml_tensor * hot  = nullptr;
++        ggml_tensor * cold = nullptr;
++    };
++    std::map<int, hot_layer_plan>     hot_plans;
++    std::vector<split_expert_entry>   split_entries;
++    ggml_context_ptr                  hot_ctx;
++    ggml_context_ptr                  cold_ctx;
++    ggml_context_ptr                  map_cpu_ctx;
++    ggml_backend_buffer_type_t        hot_buft  = nullptr;
++    ggml_backend_buffer_type_t        cold_buft = nullptr;
+ };
+ 
+ bool llama_prec_policy::apply(ggml_tensor * res, const ggml_tensor * w) const {
+@@ -1967,6 +1993,119 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+ 
+         layers.resize(n_layer_all);
+ 
++        // parse optional static hot-expert JSON (--hot-experts)
++        if (params.hot_experts_path != nullptr && params.hot_experts_path[0] != '\0' && n_expert > 0) {
++            std::ifstream f(params.hot_experts_path);
++            if (!f) {
++                throw std::runtime_error(format("%s: failed to open hot-experts JSON '%s'", __func__, params.hot_experts_path));
++            }
++            std::string json_text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
++            size_t pos = 0;
++            auto skip_ws = [&]() {
++                while (pos < json_text.size() && std::isspace((unsigned char) json_text[pos])) {
++                    ++pos;
++                }
++            };
++            auto parse_int = [&]() -> int64_t {
++                skip_ws();
++                bool neg = false;
++                if (pos < json_text.size() && json_text[pos] == '-') {
++                    neg = true;
++                    ++pos;
++                }
++                if (pos >= json_text.size() || !std::isdigit((unsigned char) json_text[pos])) {
++                    throw std::runtime_error(format("%s: invalid integer in hot-experts JSON at offset %zu", __func__, pos));
++                }
++                int64_t v = 0;
++                while (pos < json_text.size() && std::isdigit((unsigned char) json_text[pos])) {
++                    v = v * 10 + (json_text[pos++] - '0');
++                }
++                return neg ? -v : v;
++            };
++            skip_ws();
++            if (pos >= json_text.size() || json_text[pos++] != '{') {
++                throw std::runtime_error(format("%s: hot-experts JSON must start with '{'", __func__));
++            }
++            while (true) {
++                skip_ws();
++                if (pos >= json_text.size()) {
++                    throw std::runtime_error(format("%s: unexpected EOF in hot-experts JSON", __func__));
++                }
++                if (json_text[pos] == '}') {
++                    ++pos;
++                    break;
++                }
++                if (json_text[pos++] != '"') {
++                    throw std::runtime_error(format("%s: expected layer key string in hot-experts JSON at offset %zu", __func__, pos - 1));
++                }
++                size_t kstart = pos;
++                while (pos < json_text.size() && json_text[pos] != '"') {
++                    ++pos;
++                }
++                if (pos >= json_text.size()) {
++                    throw std::runtime_error(format("%s: unterminated key in hot-experts JSON", __func__));
++                }
++                std::string key = json_text.substr(kstart, pos - kstart);
++                ++pos; // closing '"'
++                int il = std::stoi(key);
++                if (il < 0 || il >= n_layer_all) {
++                    throw std::runtime_error(format("%s: hot-experts layer %d out of range [0, %d)", __func__, il, n_layer_all));
++                }
++                skip_ws();
++                if (pos >= json_text.size() || json_text[pos++] != ':') {
++                    throw std::runtime_error(format("%s: expected ':' after layer key %d", __func__, il));
++                }
++                skip_ws();
++                if (pos >= json_text.size() || json_text[pos++] != '[') {
++                    throw std::runtime_error(format("%s: expected '[' for layer %d expert list", __func__, il));
++                }
++                std::vector<int32_t> hids;
++                while (true) {
++                    skip_ws();
++                    if (pos >= json_text.size()) {
++                        throw std::runtime_error(format("%s: unexpected EOF in layer %d list", __func__, il));
++                    }
++                    if (json_text[pos] == ']') {
++                        ++pos;
++                        break;
++                    }
++                    int64_t eid = parse_int();
++                    if (eid < 0 || eid >= n_expert) {
++                        throw std::runtime_error(format("%s: hot-experts layer %d expert id %lld out of range [0, %lld)", __func__, il, (long long) eid, (long long) n_expert));
++                    }
++                    hids.push_back((int32_t) eid);
++                    skip_ws();
++                    if (pos < json_text.size() && json_text[pos] == ',') {
++                        ++pos;
++                    }
++                }
++                std::sort(hids.begin(), hids.end());
++                hids.erase(std::unique(hids.begin(), hids.end()), hids.end());
++
++                llama_model::impl::hot_layer_plan plan;
++                plan.hot_ids = std::move(hids);
++                plan.hot_map.assign((size_t) n_expert, -1);
++                plan.cold_map.assign((size_t) n_expert, -1);
++                for (size_t s = 0; s < plan.hot_ids.size(); ++s) {
++                    plan.hot_map[plan.hot_ids[s]] = (int32_t) s;
++                }
++                for (int32_t e = 0; e < (int32_t) n_expert; ++e) {
++                    if (plan.hot_map[e] < 0) {
++                        plan.cold_map[e] = (int32_t) plan.cold_ids.size();
++                        plan.cold_ids.push_back(e);
++                    }
++                }
++                pimpl->hot_plans[il] = std::move(plan);
++
++                skip_ws();
++                if (pos < json_text.size() && json_text[pos] == ',') {
++                    ++pos;
++                }
++            }
++            LLAMA_LOG_INFO("%s: loaded hot-experts plan from '%s' (%zu layers configured)\n",
++                    __func__, params.hot_experts_path, pimpl->hot_plans.size());
++        }
++
+         // call the per-model loading function
+         load_arch_tensors(ml);
+ 
+@@ -2000,6 +2139,14 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+             tensors_by_name.emplace_back(ggml_get_name(cur), cur);
+         }
+     }
++    for (ggml_context * extra_ctx : { pimpl->hot_ctx.get(), pimpl->cold_ctx.get(), pimpl->map_cpu_ctx.get() }) {
++        if (!extra_ctx) {
++            continue;
++        }
++        for (auto * cur = ggml_get_first_tensor(extra_ctx); cur != NULL; cur = ggml_get_next_tensor(extra_ctx, cur)) {
++            tensors_by_name.emplace_back(ggml_get_name(cur), cur);
++        }
++    }
+ 
+     load_prec_policy(ml);
+ 
+@@ -2111,6 +2258,34 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+         ctx_bufs.emplace_back(ctx, std::move(buf_ptrs));
+     }
+ 
++    // allocate buffers for static hot/cold split MoE experts (--hot-experts)
++    if (!pimpl->split_entries.empty()) {
++        auto alloc_extra = [&](ggml_context_ptr & ectx, ggml_backend_buffer_type_t ebuft, const char * tag) {
++            if (!ectx || ggml_get_first_tensor(ectx.get()) == nullptr) {
++                return;
++            }
++            ggml_backend_buffer_t buf = nullptr;
++            if (ml.no_alloc) {
++                buf = ggml_backend_buft_alloc_buffer(ebuft, 0);
++                for (ggml_tensor * t = ggml_get_first_tensor(ectx.get()); t != nullptr; t = ggml_get_next_tensor(ectx.get(), t)) {
++                    t->buffer = buf;
++                }
++            } else {
++                buf = ggml_backend_alloc_ctx_tensors_from_buft(ectx.get(), ebuft);
++            }
++            if (buf == nullptr) {
++                throw std::runtime_error(format("unable to allocate %s buffer (%s)", ggml_backend_buft_name(ebuft), tag));
++            }
++            ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++            std::vector<ggml_backend_buffer_ptr> ebufs;
++            ebufs.emplace_back(buf);
++            pimpl->ctxs_bufs.emplace_back(std::move(ectx), std::move(ebufs));
++        };
++        alloc_extra(pimpl->hot_ctx,     pimpl->hot_buft,                    "hot-experts GPU");
++        alloc_extra(pimpl->cold_ctx,    pimpl->cold_buft,                   "hot-experts host");
++        alloc_extra(pimpl->map_cpu_ctx, ggml_backend_cpu_buffer_type(),     "hot-experts CPU maps");
++    }
++
+     if (llama_supports_gpu_offload()) {
+         const int n_gpu = std::min(n_gpu_layers, n_layer_all);
+ 
+@@ -2139,6 +2314,96 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+         return true;
+     }
+ 
++    // load and partition static hot/cold split MoE experts before ml.load_all_data unmaps mmap ranges
++    if (!pimpl->split_entries.empty()) {
++        size_t total_hot_experts = 0;
++        size_t total_cold_experts = 0;
++        size_t total_hot_bytes = 0;
++        size_t total_cold_bytes = 0;
++        size_t n_split_layers = 0;
++
++        for (auto & [il, plan] : pimpl->hot_plans) {
++            if (!plan.hot_map_gpu) {
++                continue;
++            }
++            n_split_layers++;
++            total_hot_experts  += plan.hot_ids.size();
++            total_cold_experts += plan.cold_ids.size();
++            ggml_backend_tensor_set(plan.hot_map_gpu,  plan.hot_map.data(),  0, plan.hot_map.size()  * sizeof(int32_t));
++            ggml_backend_tensor_set(plan.cold_map_gpu, plan.cold_map.data(), 0, plan.cold_map.size() * sizeof(int32_t));
++            ggml_backend_tensor_set(plan.cold_map_cpu, plan.cold_map.data(), 0, plan.cold_map.size() * sizeof(int32_t));
++        }
++
++        ggml_backend_buffer_ptr read_buf;
++        std::vector<uint8_t> hot_stage;
++
++        for (const auto & entry : pimpl->split_entries) {
++            const auto * weight = ml.get_weight(entry.orig_name.c_str());
++            GGML_ASSERT(weight != nullptr);
++            const auto & plan = pimpl->hot_plans.at(entry.il);
++            const size_t full_bytes  = ggml_nbytes(weight->tensor);
++            const size_t slice_bytes = weight->tensor->nb[2];
++            GGML_ASSERT(entry.hot->nb[2] == slice_bytes && entry.cold->nb[2] == slice_bytes);
++
++            const uint8_t * src_data = nullptr;
++            if (ml.use_mmap) {
++                const auto & mapping = ml.mappings.at(weight->idx);
++                src_data = (const uint8_t *) mapping->addr() + weight->offs;
++            } else {
++                const auto & file = ml.files.at(weight->idx);
++                const size_t align          = file->read_alignment();
++                const size_t aligned_offset = weight->offs & ~(align - 1);
++                const size_t pad            = weight->offs - aligned_offset;
++                const size_t read_size      = (pad + full_bytes + align - 1) & ~(align - 1);
++                const size_t buf_size       = read_size + align - 1;
++
++                const size_t cur_buf_size = read_buf ? ggml_backend_buffer_get_size(read_buf.get()) : 0;
++                if (!read_buf || cur_buf_size < buf_size) {
++                    read_buf.reset();
++                    read_buf.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), buf_size));
++                    if (!read_buf) {
++                        throw std::runtime_error(format("%s: failed to allocate %zu-byte staging buffer for hot-expert split", __func__, buf_size));
++                    }
++                }
++                uint8_t * read_dst = (uint8_t *) GGML_PAD((uintptr_t) ggml_backend_buffer_get_base(read_buf.get()), align);
++                file->seek(aligned_offset, SEEK_SET);
++                file->read_raw_unsafe(read_dst, read_size);
++                src_data = read_dst + pad;
++            }
++
++            if (ml.check_tensors && !ggml_validate_row_data(weight->tensor->type, src_data, full_bytes)) {
++                throw std::runtime_error(format("tensor '%s' has invalid data", entry.orig_name.c_str()));
++            }
++
++            // copy cold slices directly into host buffer (Vulkan_Host or CPU)
++            GGML_ASSERT(entry.cold->data != nullptr && ggml_backend_buffer_is_host(entry.cold->buffer));
++            uint8_t * cold_dst = (uint8_t *) entry.cold->data;
++            for (size_t cs = 0; cs < plan.cold_ids.size(); ++cs) {
++                const int32_t e = plan.cold_ids[cs];
++                std::memcpy(cold_dst + cs * slice_bytes, src_data + (size_t) e * slice_bytes, slice_bytes);
++            }
++
++            // pack hot slices contiguously and upload once to GPU VRAM
++            const size_t hot_bytes = plan.hot_ids.size() * slice_bytes;
++            if (hot_stage.size() < hot_bytes) {
++                hot_stage.resize(hot_bytes);
++            }
++            for (size_t hs = 0; hs < plan.hot_ids.size(); ++hs) {
++                const int32_t e = plan.hot_ids[hs];
++                std::memcpy(hot_stage.data() + hs * slice_bytes, src_data + (size_t) e * slice_bytes, slice_bytes);
++            }
++            ggml_backend_tensor_set(entry.hot, hot_stage.data(), 0, hot_bytes);
++
++            total_hot_bytes  += hot_bytes;
++            total_cold_bytes += plan.cold_ids.size() * slice_bytes;
++        }
++
++        LLAMA_LOG_INFO("%s: hot-experts split %zu layers: %zu hot experts (%.2f MiB on %s), %zu cold experts (%.2f MiB on %s)\n",
++                __func__, n_split_layers,
++                total_hot_experts,  total_hot_bytes  / 1024.0 / 1024.0, ggml_backend_buft_name(pimpl->hot_buft),
++                total_cold_experts, total_cold_bytes / 1024.0 / 1024.0, ggml_backend_buft_name(pimpl->cold_buft));
++    }
++
+     // without mmap, load non-host buffers first: their tensors go through a staging buffer, which is cheapest while the fewest weights are resident
+     if (!ml.use_mmap) {
+         std::stable_partition(ctx_bufs.begin(), ctx_bufs.end(), [](const auto & x) {
+@@ -2923,6 +3188,10 @@ bool llama_model::has_tensor_overrides() const {
+     return pimpl->has_tensor_overrides;
+ }
+ 
++bool llama_model::has_hot_experts() const {
++    return !pimpl->split_entries.empty();
++}
++
+ const ggml_tensor * llama_model::get_tensor(const char * name) const {
+     auto it = std::find_if(tensors_by_name.begin(), tensors_by_name.end(),
+             [name](const std::pair<std::string, ggml_tensor *> & it) {
+@@ -3678,6 +3947,7 @@ llama_model_params llama_model_default_params() {
+         /*.progress_callback           =*/ nullptr,
+         /*.progress_callback_user_data =*/ nullptr,
+         /*.kv_overrides                =*/ nullptr,
++        /*.hot_experts_path            =*/ nullptr,
+         /*.vocab_only                  =*/ false,
+         /*.check_tensors               =*/ false,
+         /*.use_extra_bufts             =*/ true,
+@@ -4207,6 +4477,92 @@ void llama_model_base::create_tensor_gate_up_exps(llama_layer & layer, int bid,
+     }
+ }
+ 
++bool llama_model_base::create_split_moe_exps(llama_layer & layer, int bid, int64_t n_embd_, int64_t n_ff_, int64_t n_expert_, int flags) {
++    if ((flags & TENSOR_SKIP) || ml == nullptr || ml->files.empty() || devices.empty()) {
++        return false;
++    }
++    auto it = pimpl->hot_plans.find(bid);
++    if (it == pimpl->hot_plans.end()) {
++        return false;
++    }
++    auto & plan = it->second;
++    if (plan.hot_ids.empty() || plan.cold_ids.empty()) {
++        return false;
++    }
++
++    ggml_backend_dev_t layer_dev = pimpl->dev_layer.at(bid).dev;
++    if (layer_dev == nullptr || ggml_backend_dev_type(layer_dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
++        return false;
++    }
++
++    const std::string name_gate = tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", bid).str();
++    const std::string name_up   = tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", bid).str();
++    const std::string name_down = tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", bid).str();
++
++    const auto * w_gate = ml->get_weight(name_gate.c_str());
++    const auto * w_up   = ml->get_weight(name_up.c_str());
++    const auto * w_down = ml->get_weight(name_down.c_str());
++    if (!w_gate || !w_up || !w_down) {
++        return false;
++    }
++    if (ggml_needs_scale(w_gate->tensor->type) || ggml_needs_scale(w_up->tensor->type) || ggml_needs_scale(w_down->tensor->type)) {
++        throw std::runtime_error(format("%s: --hot-experts does not support scaled expert types yet (layer %d)", __func__, bid));
++    }
++
++    ml->check_tensor_dims(name_gate, { n_embd_, n_ff_,   n_expert_ }, true, false);
++    ml->check_tensor_dims(name_up,   { n_embd_, n_ff_,   n_expert_ }, true, false);
++    ml->check_tensor_dims(name_down, { n_ff_,   n_embd_, n_expert_ }, true, false);
++
++    if (!pimpl->hot_ctx) {
++        pimpl->hot_buft = ggml_backend_dev_buffer_type(layer_dev);
++        ggml_backend_buffer_type_t host_buft = (!ml->use_mmap && !params.no_host) ? ggml_backend_dev_host_buffer_type(layer_dev) : nullptr;
++        pimpl->cold_buft = host_buft ? host_buft : ggml_backend_cpu_buffer_type();
++
++        const size_t n_lay = (size_t) hparams.n_layer_all;
++        auto make_ctx = [](size_t n_t) {
++            ggml_init_params gp = { n_t * ggml_tensor_overhead(), nullptr, true };
++            ggml_context_ptr c(ggml_init(gp));
++            if (!c) {
++                throw std::runtime_error("failed to create hot-experts ggml context");
++            }
++            return c;
++        };
++        pimpl->hot_ctx     = make_ctx(n_lay * 6);
++        pimpl->cold_ctx    = make_ctx(n_lay * 4);
++        pimpl->map_cpu_ctx = make_ctx(n_lay * 2);
++    }
++
++    const int64_t n_hot  = (int64_t) plan.hot_ids.size();
++    const int64_t n_cold = (int64_t) plan.cold_ids.size();
++
++    auto make_pair = [&](const std::string & orig_name, const ggml_tensor * orig, ggml_tensor *& out_hot, ggml_tensor *& out_cold) {
++        out_hot  = ggml_new_tensor_3d(pimpl->hot_ctx.get(),  orig->type, orig->ne[0], orig->ne[1], n_hot);
++        out_cold = ggml_new_tensor_3d(pimpl->cold_ctx.get(), orig->type, orig->ne[0], orig->ne[1], n_cold);
++        ggml_format_name(out_hot,  "%s.hot",  orig_name.c_str());
++        ggml_format_name(out_cold, "%s.cold", orig_name.c_str());
++        pimpl->split_entries.push_back({ orig_name, bid, out_hot, out_cold });
++        ml->n_created++;
++        ml->size_data -= ggml_nbytes(orig);
++    };
++
++    make_pair(name_gate, w_gate->tensor, layer.ffn_gate_exps_hot, layer.ffn_gate_exps);
++    make_pair(name_up,   w_up->tensor,   layer.ffn_up_exps_hot,   layer.ffn_up_exps);
++    make_pair(name_down, w_down->tensor, layer.ffn_down_exps_hot, layer.ffn_down_exps);
++
++    layer.ffn_hot_map_gpu  = ggml_new_tensor_2d(pimpl->hot_ctx.get(),     GGML_TYPE_I32, 1, n_expert_);
++    layer.ffn_cold_map_gpu = ggml_new_tensor_2d(pimpl->hot_ctx.get(),     GGML_TYPE_I32, 1, n_expert_);
++    layer.ffn_cold_map_cpu = ggml_new_tensor_2d(pimpl->map_cpu_ctx.get(), GGML_TYPE_I32, 1, n_expert_);
++    ggml_format_name(layer.ffn_hot_map_gpu,  "blk.%d.ffn_hot_map_gpu",  bid);
++    ggml_format_name(layer.ffn_cold_map_gpu, "blk.%d.ffn_cold_map_gpu", bid);
++    ggml_format_name(layer.ffn_cold_map_cpu, "blk.%d.ffn_cold_map_cpu", bid);
++
++    plan.hot_map_gpu  = layer.ffn_hot_map_gpu;
++    plan.cold_map_gpu = layer.ffn_cold_map_gpu;
++    plan.cold_map_cpu = layer.ffn_cold_map_cpu;
++
++    return true;
++}
++
+ void llama_model_base::create_tensor_qkv(llama_layer & layer, int bid,
+         int64_t n_embd_, int64_t n_embd_q_, int64_t n_embd_k_, int64_t n_embd_v_,
+         int flags) {
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 768e513..8877334 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -368,6 +368,13 @@ struct llama_layer {
+     struct ggml_tensor * ffn_down_exps     = nullptr;
+     struct ggml_tensor * ffn_up_exps       = nullptr;
+     struct ggml_tensor * ffn_gate_up_exps  = nullptr;
++    // static hot-expert VRAM split (optional, --hot-experts)
++    struct ggml_tensor * ffn_gate_exps_hot = nullptr;
++    struct ggml_tensor * ffn_down_exps_hot = nullptr;
++    struct ggml_tensor * ffn_up_exps_hot   = nullptr;
++    struct ggml_tensor * ffn_hot_map_gpu   = nullptr; // I32 [1, n_expert] on GPU (hot slot or -1)
++    struct ggml_tensor * ffn_cold_map_gpu  = nullptr; // I32 [1, n_expert] on GPU (cold slot or -1, prefill)
++    struct ggml_tensor * ffn_cold_map_cpu  = nullptr; // I32 [1, n_expert] on CPU (cold slot or -1, decode)
+     struct ggml_tensor * ffn_gate_inp_b    = nullptr;
+     struct ggml_tensor * ffn_gate_exps_b   = nullptr;
+     struct ggml_tensor * ffn_down_exps_b   = nullptr;
+@@ -1041,6 +1048,7 @@ struct llama_model {
+     ggml_backend_buffer_type_t select_buft(int il) const;
+ 
+     bool has_tensor_overrides() const;
++    bool has_hot_experts() const;
+ 
+     const struct ggml_tensor * get_tensor(const char * name) const;
+ 
+@@ -1121,6 +1129,10 @@ struct llama_model_base : public llama_model {
+     void create_tensor_gate_up_exps(llama_layer & layer, int bid, int64_t n_embd_,
+                 int64_t n_ff_, int64_t n_expert_, int flags);
+ 
++    // helper: split MoE experts into hot (GPU VRAM) and cold (host RAM) tensors if configured via --hot-experts
++    bool create_split_moe_exps(llama_layer & layer, int bid, int64_t n_embd_,
++                int64_t n_ff_, int64_t n_expert_, int flags);
++
+     // helper: try to load merged qkv first, fall back to separate q, k, v
+     void create_tensor_qkv(llama_layer & layer, int bid,
+                 int64_t n_embd_, int64_t n_embd_q_, int64_t n_embd_k_, int64_t n_embd_v_,
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index e88a12e..cf8936e 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -306,8 +306,10 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+         }
+ 
+         layer.ffn_gate_inp  = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,  "weight", il), { n_embd, n_expert }, flags);
+-        layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { n_ff_exp, n_embd, n_expert }, flags);
+-        create_tensor_gate_up_exps(layer, il, n_embd, n_ff_exp, n_expert, flags);
++        if (!create_split_moe_exps(layer, il, n_embd, n_ff_exp, n_expert, flags)) {
++            layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { n_ff_exp, n_embd, n_expert }, flags);
++            create_tensor_gate_up_exps(layer, il, n_embd, n_ff_exp, n_expert, flags);
++        }
+ 
+         layer.ffn_gate_inp_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP_SHEXP, "weight", il), { n_embd }, flags);
+         layer.ffn_gate_shexp     = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP,     "weight", il), { n_embd, n_ff_shexp }, flags);
+@@ -1236,6 +1238,164 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+         return cur;
+     }
+ 
++    if (model.layers[il].ffn_gate_exps_hot != nullptr) {
++        const auto & layer = model.layers[il];
++
++        // 1. Router (identical to build_moe_ffn, runs on GPU)
++        ggml_tensor * logits = build_lora_mm(layer.ffn_gate_inp, cur); // [n_expert, n_tokens]
++        cb(logits, "ffn_moe_logits", il);
++
++        ggml_tensor * probs = ggml_soft_max(ctx0, logits);
++        cb(probs, "ffn_moe_probs", il);
++
++        ggml_tensor * selected_experts = ggml_argsort_top_k(ctx0, probs, n_expert_used); // [n_expert_used, n_tokens]
++        cb(selected_experts->src[0], "ffn_moe_argsort", il);
++        cb(selected_experts, "ffn_moe_topk", il);
++
++        ggml_tensor * probs_3d = ggml_reshape_3d(ctx0, probs, 1, n_expert, n_tokens);
++        ggml_tensor * weights  = ggml_get_rows(ctx0, probs_3d, selected_experts); // [1, n_expert_used, n_tokens]
++        cb(weights, "ffn_moe_weights", il);
++
++        weights = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
++        ggml_tensor * weights_sum = ggml_sum_rows(ctx0, weights); // [1, n_tokens]
++        cb(weights_sum, "ffn_moe_weights_sum", il);
++        if (hparams.expert_weights_norm_eps > 0.0f) {
++            weights_sum = ggml_scale_bias(ctx0, weights_sum, 1.0f, hparams.expert_weights_norm_eps);
++        } else {
++            weights_sum = ggml_clamp(ctx0, weights_sum, 6.103515625e-5, INFINITY);
++        }
++        cb(weights_sum, "ffn_moe_weights_sum_clamped", il);
++        weights = ggml_div(ctx0, weights, weights_sum);
++        cb(weights, "ffn_moe_weights_norm", il);
++        weights = ggml_reshape_3d(ctx0, weights, 1, n_expert_used, n_tokens);
++        if (hparams.expert_weights_scale != 0.0f && hparams.expert_weights_scale != 1.0f) {
++            weights = ggml_scale(ctx0, weights, hparams.expert_weights_scale);
++            cb(weights, "ffn_moe_weights_scaled", il);
++        }
++
++        // Materialize router outputs and FFN input before hot/cold branches so scheduler prefetch_inputs
++        // can prefetch (cur, selected_experts, weights) for CPU cold_moe while GPU computes hot_moe + shexp.
++        ggml_build_forward_expand(gf, weights);
++        ggml_build_forward_expand(gf, cur);
++
++        // Determine whether cold host-weight MUL_MAT_ID will be offloaded to GPU (prefill) or run on CPU (decode)
++        bool cold_on_gpu = false;
++        if (cparams.op_offload && sched != nullptr) {
++            ggml_tensor probe = {};
++            probe.op    = GGML_OP_MUL_MAT_ID;
++            probe.type  = GGML_TYPE_F32;
++            probe.ne[0] = 1;
++            probe.ne[1] = n_expert_used;
++            probe.ne[2] = n_tokens;
++            probe.ne[3] = 1;
++            const int nb = ggml_backend_sched_get_n_backends(sched);
++            for (int bi = 0; bi < nb; ++bi) {
++                ggml_backend_t bk = ggml_backend_sched_get_backend(sched, bi);
++                if (bk != backend_cpu && ggml_backend_offload_op(bk, &probe)) {
++                    cold_on_gpu = true;
++                    break;
++                }
++            }
++        }
++
++        ggml_tensor * flat_sel = ggml_is_contiguous(selected_experts) ? selected_experts : ggml_cont(ctx0, selected_experts);
++        flat_sel = ggml_reshape_1d(ctx0, flat_sel, n_expert_used * n_tokens);
++        ggml_tensor * cur_3d = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
++
++        auto reduce_experts = [&](ggml_tensor * exps, bool pin_cpu) -> ggml_tensor * {
++            ggml_build_forward_expand(gf, exps);
++            ggml_tensor * slices[LLAMA_MAX_EXPERTS] = { nullptr };
++            for (int64_t i = 0; i < n_expert_used; ++i) {
++                slices[i] = ggml_view_2d(ctx0, exps, n_embd, n_tokens, exps->nb[2], i * exps->nb[1]);
++                ggml_build_forward_expand(gf, slices[i]);
++            }
++            ggml_tensor * out = slices[0];
++            for (int64_t i = 1; i < n_expert_used; ++i) {
++                out = ggml_add(ctx0, out, slices[i]);
++                if (pin_cpu && backend_cpu) {
++                    ggml_backend_sched_set_tensor_backend(sched, out, backend_cpu);
++                }
++                ggml_build_forward_expand(gf, out);
++            }
++            if (n_expert_used == 1) {
++                out = ggml_cont(ctx0, out);
++                if (pin_cpu && backend_cpu) {
++                    ggml_backend_sched_set_tensor_backend(sched, out, backend_cpu);
++                }
++            }
++            return out;
++        };
++
++        // 2. Hot GPU branch (VRAM-resident hot experts) + shared expert (both on GPU, overlapped with CPU cold branch on decode)
++        ggml_tensor * hot_ids_flat = ggml_get_rows(ctx0, layer.ffn_hot_map_gpu, flat_sel);
++        cb(hot_ids_flat, "ffn_moe_hot_ids", il);
++        ggml_tensor * hot_ids  = ggml_reshape_2d(ctx0, hot_ids_flat, n_expert_used, n_tokens);
++        ggml_tensor * hot_up   = ggml_mul_mat_id(ctx0, layer.ffn_up_exps_hot,   cur_3d, hot_ids);
++        cb(hot_up, "ffn_moe_hot_up", il);
++        ggml_tensor * hot_gate = ggml_mul_mat_id(ctx0, layer.ffn_gate_exps_hot, cur_3d, hot_ids);
++        cb(hot_gate, "ffn_moe_hot_gate", il);
++        ggml_tensor * hot_sw   = ggml_swiglu_split(ctx0, hot_gate, hot_up);
++        cb(hot_sw, "ffn_moe_hot_swiglu", il);
++        ggml_tensor * hot_down = ggml_mul_mat_id(ctx0, layer.ffn_down_exps_hot, hot_sw, hot_ids);
++        cb(hot_down, "ffn_moe_hot_down", il);
++        hot_down = ggml_mul(ctx0, hot_down, weights);
++        cb(hot_down, "ffn_moe_hot_weighted", il);
++        ggml_tensor * gpu_ffn = reduce_experts(hot_down, false);
++        cb(gpu_ffn, "ffn_moe_hot_out", il);
++
++        if (layer.ffn_up_shexp != nullptr) {
++            ggml_tensor * ffn_shexp =
++                build_ffn(cur,
++                    layer.ffn_up_shexp, NULL,
++                    layer.ffn_gate_shexp, NULL,
++                    layer.ffn_down_shexp, NULL,
++                    NULL,
++                    LLM_FFN_SILU, LLM_FFN_PAR, il);
++            cb(ffn_shexp, "ffn_shexp", il);
++
++            ggml_tensor * shared_gate = build_lora_mm(layer.ffn_gate_inp_shexp, cur);
++            cb(shared_gate, "shared_expert_gate", il);
++
++            shared_gate = ggml_sigmoid(ctx0, shared_gate);
++            cb(shared_gate, "shared_expert_gate_sigmoid", il);
++
++            ffn_shexp = ggml_mul(ctx0, ffn_shexp, shared_gate);
++            cb(ffn_shexp, "ffn_shexp_gated", il);
++
++            gpu_ffn = ggml_add(ctx0, gpu_ffn, ffn_shexp);
++            cb(gpu_ffn, "ffn_gpu_part", il);
++        }
++        ggml_build_forward_expand(gf, gpu_ffn);
++
++        // 3. Cold branch (CPU during decode < 32, GPU host-weight offloaded + hwpipe during prefill >= 32)
++        ggml_tensor * cold_map      = cold_on_gpu ? layer.ffn_cold_map_gpu : layer.ffn_cold_map_cpu;
++        ggml_tensor * cold_ids_flat = ggml_get_rows(ctx0, cold_map, flat_sel);
++        if (!cold_on_gpu && backend_cpu) {
++            ggml_backend_sched_set_tensor_backend(sched, cold_ids_flat, backend_cpu);
++        }
++        cb(cold_ids_flat, "ffn_moe_cold_ids", il);
++        ggml_tensor * cold_ids  = ggml_reshape_2d(ctx0, cold_ids_flat, n_expert_used, n_tokens);
++        ggml_tensor * cold_up   = ggml_mul_mat_id(ctx0, layer.ffn_up_exps,   cur_3d, cold_ids);
++        cb(cold_up, "ffn_moe_up", il);
++        ggml_tensor * cold_gate = ggml_mul_mat_id(ctx0, layer.ffn_gate_exps, cur_3d, cold_ids);
++        cb(cold_gate, "ffn_moe_gate", il);
++        ggml_tensor * cold_sw   = ggml_swiglu_split(ctx0, cold_gate, cold_up);
++        cb(cold_sw, "ffn_moe_swiglu", il);
++        ggml_tensor * cold_down = ggml_mul_mat_id(ctx0, layer.ffn_down_exps, cold_sw, cold_ids);
++        cb(cold_down, "ffn_moe_down", il);
++        cold_down = ggml_mul(ctx0, cold_down, weights);
++        if (!cold_on_gpu && backend_cpu) {
++            ggml_backend_sched_set_tensor_backend(sched, cold_down, backend_cpu);
++        }
++        cb(cold_down, "ffn_moe_weighted", il);
++        ggml_tensor * cold_out = reduce_experts(cold_down, !cold_on_gpu);
++        cb(cold_out, "ffn_moe_cold_out", il);
++
++        cur = ggml_add(ctx0, gpu_ffn, cold_out);
++        cb(cur, "ffn_out", il);
++        return cur;
++    }
++
+     ggml_tensor * moe_out =
+         build_moe_ffn(cur,
+             model.layers[il].ffn_gate_inp,

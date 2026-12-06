@@ -1,0 +1,740 @@
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 88def15..2300e3b 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -1190,6 +1190,10 @@ struct ggml_backend_sched_split {
+     struct ggml_tensor ** inputs;
+     int n_inputs;
+     int inputs_capacity;
++    bool hw_pipelined;
++    int hw_hoist_to;
++    int hw_wait_split;
++    bool hw_record_event;
+     // graph view of this split
+     struct ggml_cgraph graph;
+ };
+@@ -1269,6 +1273,14 @@ struct ggml_backend_sched {
+     int n_prefetched;
+     int prefetch_split;     // the split that reads the prefetched inputs
+     int prefetch_backend_id; // the backend that copies them
++
++    // host-weight double-buffered upload/compute overlap
++    bool hw_pipeline;
++    bool hw_isolate_down;
++    int  hw_double_hoist; // 0=off, 1=all bodies, 2=skip double-hoist on FLASH_ATTN_EXT bodies, 3=skip all hoist into FLASH_ATTN_EXT bodies
++    int  hw_skip_sparse_ratio;
++    ggml_backend_event_t hw_events[GGML_SCHED_MAX_BACKENDS][8];
++    bool hw_events_used[GGML_SCHED_MAX_BACKENDS];
+ };
+ 
+ #define hash_id(tensor) ggml_hash_find_or_insert(&sched->hash_set, tensor)
+@@ -1725,6 +1737,162 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+         GGML_ASSERT(*cur_backend_id != -1);
+     }
+ 
++    // Round 9/10: reorder independent GPU shared-expert subgraphs ahead of CPU routed-MoE islands
++    // so ggml_backend_sched_prefetch_inputs overlaps GPU shexp with CPU MoE and avoids blocking G2C syncs
++    std::unordered_set<struct ggml_tensor *> r9_split_before;
++    const char * env_r9_shexp = getenv("GGML_R9_SHEXP_OVERLAP");
++    if ((env_r9_shexp == NULL || atoi(env_r9_shexp) != 0) && sched->n_copies == 1 && sched->n_backends >= 2) {
++        int cpu_bid = sched->n_backends - 1;
++        int gpu_bid = 0;
++        if (ggml_backend_dev_type(ggml_backend_get_device(sched->backends[cpu_bid])) == GGML_BACKEND_DEVICE_TYPE_CPU &&
++            ggml_backend_dev_type(ggml_backend_get_device(sched->backends[gpu_bid])) != GGML_BACKEND_DEVICE_TYPE_CPU) {
++            auto base_t = [](const struct ggml_tensor * t) -> const struct ggml_tensor * {
++                return t && t->view_src ? t->view_src : t;
++            };
++            auto name_is_shexp = [](const struct ggml_tensor * t) -> bool {
++                if (!t) return false;
++                return strstr(t->name, "shexp") != NULL || strstr(t->name, "shared_expert") != NULL;
++            };
++            int pos = 0;
++            while (pos < graph->n_nodes) {
++                if (ggml_is_view_op(graph->nodes[pos]->op) || tensor_backend_id(graph->nodes[pos]) != cpu_bid) {
++                    pos++;
++                    continue;
++                }
++                int c_start = pos;
++                bool has_mm_id = false;
++                while (pos < graph->n_nodes) {
++                    struct ggml_tensor * cn = graph->nodes[pos];
++                    if (!ggml_is_view_op(cn->op) && tensor_backend_id(cn) != cpu_bid) {
++                        break;
++                    }
++                    if (cn->op == GGML_OP_MUL_MAT_ID) {
++                        has_mm_id = true;
++                    }
++                    pos++;
++                }
++                int c_end = pos;
++                if (!has_mm_id || c_start == 0 || c_end >= graph->n_nodes) {
++                    continue;
++                }
++                std::unordered_set<const struct ggml_tensor *> dep_cpu;
++                std::unordered_set<const struct ggml_tensor *> crossed_reads;
++                auto record_reads = [&](const struct ggml_tensor * t) {
++                    for (int j = 0; j < GGML_MAX_SRC; j++) {
++                        if (t->src[j]) {
++                            crossed_reads.insert(t->src[j]);
++                            crossed_reads.insert(base_t(t->src[j]));
++                        }
++                    }
++                    if (t->view_src) {
++                        crossed_reads.insert(t->view_src);
++                        crossed_reads.insert(base_t(t->view_src));
++                    }
++                };
++                for (int k = c_start; k < c_end; k++) {
++                    dep_cpu.insert(graph->nodes[k]);
++                    dep_cpu.insert(base_t(graph->nodes[k]));
++                    record_reads(graph->nodes[k]);
++                }
++                std::unordered_set<const struct ggml_tensor *> shexp_set;
++                std::vector<int> shexp_idx;
++                int scan_lim = std::min(graph->n_nodes, c_end + 64);
++                for (int k = c_end; k < scan_lim; k++) {
++                    struct ggml_tensor * gn = graph->nodes[k];
++                    int gbid = tensor_backend_id(gn);
++                    if (!ggml_is_view_op(gn->op) && gbid != gpu_bid) {
++                        break;
++                    }
++                    if (gn->op == GGML_OP_CPY || gn->op == GGML_OP_SET || gn->op == GGML_OP_SET_ROWS ||
++                        gn->op == GGML_OP_SSM_CONV || gn->op == GGML_OP_GATED_DELTA_NET ||
++                        gn->op == GGML_OP_FLASH_ATTN_EXT) {
++                        break;
++                    }
++                    bool depends_cpu = dep_cpu.count(base_t(gn)) > 0;
++                    // Forbid hoisting any non-view op that mutates an existing/in-place tensor or writes a crossed read
++                    if (!ggml_is_view_op(gn->op) &&
++                        (gn->view_src != NULL || crossed_reads.count(gn) > 0 || crossed_reads.count(base_t(gn)) > 0)) {
++                        depends_cpu = true;
++                    }
++                    bool touches_shexp = name_is_shexp(gn);
++                    for (int j = 0; j < GGML_MAX_SRC; j++) {
++                        struct ggml_tensor * s = gn->src[j];
++                        if (!s) continue;
++                        if (dep_cpu.count(s) || dep_cpu.count(base_t(s))) {
++                            depends_cpu = true;
++                        }
++                        if (name_is_shexp(s) || shexp_set.count(s) || shexp_set.count(base_t(s))) {
++                            touches_shexp = true;
++                        }
++                    }
++                    if (gn->view_src) {
++                        if (dep_cpu.count(gn->view_src) || dep_cpu.count(base_t(gn->view_src))) {
++                            depends_cpu = true;
++                        }
++                        if (shexp_set.count(gn->view_src) || shexp_set.count(base_t(gn->view_src))) {
++                            touches_shexp = true;
++                        }
++                    }
++                    if (depends_cpu) {
++                        dep_cpu.insert(gn);
++                        dep_cpu.insert(base_t(gn));
++                        record_reads(gn);
++                        continue;
++                    }
++                    if (touches_shexp) {
++                        bool all_src_ok = true;
++                        for (int j = 0; j < GGML_MAX_SRC; j++) {
++                            struct ggml_tensor * s = gn->src[j];
++                            if (!s) continue;
++                            for (int m = c_end; m < k; m++) {
++                                if ((graph->nodes[m] == s || base_t(graph->nodes[m]) == base_t(s)) && !shexp_set.count(graph->nodes[m])) {
++                                    all_src_ok = false;
++                                    break;
++                                }
++                            }
++                        }
++                        if (all_src_ok) {
++                            shexp_idx.push_back(k);
++                            shexp_set.insert(gn);
++                            shexp_set.insert(base_t(gn));
++                        } else {
++                            dep_cpu.insert(gn);
++                            dep_cpu.insert(base_t(gn));
++                            record_reads(gn);
++                        }
++                    } else {
++                        record_reads(gn);
++                    }
++                }
++                if (!shexp_idx.empty()) {
++                    int max_idx = shexp_idx.back();
++                    std::vector<bool> is_shexp(max_idx - c_start + 1, false);
++                    std::vector<struct ggml_tensor *> reordered;
++                    reordered.reserve(max_idx - c_start + 1);
++                    for (int idx : shexp_idx) {
++                        is_shexp[idx - c_start] = true;
++                        reordered.push_back(graph->nodes[idx]);
++                    }
++                    for (int k = c_start; k <= max_idx; k++) {
++                        if (!is_shexp[k - c_start]) {
++                            reordered.push_back(graph->nodes[k]);
++                        }
++                    }
++                    for (int k = c_start; k <= max_idx; k++) {
++                        graph->nodes[k] = reordered[k - c_start];
++                    }
++                    for (struct ggml_tensor * sn : reordered) {
++                        if (!ggml_is_view_op(sn->op)) {
++                            r9_split_before.insert(sn);
++                            break;
++                        }
++                    }
++                    pos = c_end + (int) shexp_idx.size();
++                }
++            }
++        }
++    }
++
+     // pass 5: split graph, find tensors that need to be copied
+     {
+         int i_split = 0;
+@@ -1742,6 +1910,19 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+         split->n_inputs = 0;
+         int cur_backend_id = split->backend_id;
+         bool split_has_nodes = false;
++        bool split_has_hw_mm = false;
++        auto node_has_host_weight = [&](struct ggml_tensor * n, int bid) -> bool {
++            for (int j = 0; j < GGML_MAX_SRC; j++) {
++                struct ggml_tensor * src = n->src[j];
++                if (src != NULL && src->buffer != NULL && src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
++                    int src_backend_id = tensor_backend_id(src);
++                    if (src_backend_id != bid && !ggml_backend_sched_buffer_supported(sched, src, bid)) {
++                        return true;
++                    }
++                }
++            }
++            return false;
++        };
+         for (; i < graph->n_nodes; i++) {
+             struct ggml_tensor * node = graph->nodes[i];
+ 
+@@ -1756,20 +1937,32 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+             // check if we should start a new split based on the sources of the current node
+             // this also applies to a split without inputs, e.g. one that follows a split that only writes to a host buffer
+             bool need_new_split = false;
++            bool cur_node_has_hw = false;
+             if (node_backend_id == cur_backend_id && split_has_nodes) {
+-                for (int j = 0; j < GGML_MAX_SRC; j++) {
+-                    struct ggml_tensor * src = node->src[j];
+-                    if (src == NULL) {
+-                        continue;
+-                    }
+-                    // check if a weight is on a different and incompatible backend
+-                    // by starting a new split, the memory of the previously offloaded weights can be reused
+-                    if (src->buffer != NULL && src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+-                        int src_backend_id = tensor_backend_id(src);
+-                        if (src_backend_id != cur_backend_id && !ggml_backend_sched_buffer_supported(sched, src, cur_backend_id)) {
+-                            need_new_split = true;
++                cur_node_has_hw = node_has_host_weight(node, cur_backend_id);
++                if (cur_node_has_hw || r9_split_before.count(node)) {
++                    need_new_split = true;
++                } else if (sched->hw_pipeline && (sched->hw_isolate_down || sched->hw_double_hoist) && sched->n_copies == 1 && split_has_hw_mm) {
++                    // isolate down_exps MUL_MAT_ID from the long DeltaNet/Attn body that follows it so its
++                    // VRAM slot is freed immediately after down_exps finishes (letting next layer's gate+up upload during body)
++                    bool next_hw_soon = false;
++                    int checked = 0;
++                    for (int k = i; k < graph->n_nodes && checked < 4; k++) {
++                        struct ggml_tensor * kn = graph->nodes[k];
++                        if (ggml_is_view_op(kn->op)) {
++                            continue;
++                        }
++                        if (tensor_backend_id(kn) != cur_backend_id) {
+                             break;
+                         }
++                        if (node_has_host_weight(kn, cur_backend_id)) {
++                            next_hw_soon = true;
++                            break;
++                        }
++                        checked++;
++                    }
++                    if (!next_hw_soon) {
++                        need_new_split = true;
+                     }
+                 }
+             }
+@@ -1792,6 +1985,10 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+                 split->i_start = i;
+                 split->n_inputs = 0;
+                 cur_backend_id = node_backend_id;
++                split_has_hw_mm = false;
++            }
++            if (node->op == GGML_OP_MUL_MAT_ID && (cur_node_has_hw || node_has_host_weight(node, cur_backend_id))) {
++                split_has_hw_mm = true;
+             }
+             split_has_nodes = true;
+ 
+@@ -1975,16 +2172,114 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+ 
+     int n_dep_nodes_added = 0;
+ 
++    int hw_pipe_count = 0;
++    int hw_double_hoist = 0;
++    // identify host-weight splits eligible for double-buffered upload/compute overlap
+     for (int i = 0; i < sched->n_splits; i++) {
+         struct ggml_backend_sched_split * split = &sched->splits[i];
+-
+-        // add inputs to the graph copy so that they are allocated by ggml-alloc at the start of the split
++        split->hw_pipelined = false;
++        split->hw_hoist_to = -1;
++        split->hw_wait_split = -1;
++        split->hw_record_event = false;
++    }
++    for (int i = 1; i < sched->n_splits; i++) {
++        struct ggml_backend_sched_split * split = &sched->splits[i];
++        if (!sched->hw_pipeline || sched->n_copies != 1 || split->n_inputs == 0) {
++            continue;
++        }
++        const int b = split->backend_id;
++        if (sched->splits[i - 1].backend_id != b || sched->hw_events[b][0] == NULL) {
++            continue;
++        }
++        bool ok = true;
+         for (int j = 0; j < split->n_inputs; j++) {
++            struct ggml_tensor * in = split->inputs[j];
++            if ((in->flags & GGML_TENSOR_FLAG_INPUT) ||
++                in->buffer == NULL ||
++                ggml_backend_buffer_get_usage(in->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
++                !ggml_backend_buffer_is_host(in->buffer)) {
++                ok = false;
++                break;
++            }
++        }
++        if (!ok) {
++            continue;
++        }
++        // default hoist to start of i-1; if i-1 is gate_exps hoisted to a non-hw body at i-2,
++        // hoist up_exps all the way to i-2 too so BOTH gate+up upload during the long DeltaNet/Attn body.
++        // Modes 2/3 avoid peak-VRAM inflation across FLASH_ATTN_EXT bodies while keeping full double-hoist on DeltaNet bodies.
++        auto split_has_flash_attn = [](const struct ggml_backend_sched_split * sp) -> bool {
++            for (int k = 0; k < sp->graph.n_nodes; k++) {
++                if (sp->graph.nodes[k]->op == GGML_OP_FLASH_ATTN_EXT) {
++                    return true;
++                }
++            }
++            return false;
++        };
++        if (sched->hw_double_hoist == 3 && !sched->splits[i - 1].hw_pipelined && split_has_flash_attn(&sched->splits[i - 1])) {
++            continue;
++        }
++        int h = i - 1;
++        if (sched->hw_double_hoist > 0 && i >= 2 && sched->splits[i - 1].hw_pipelined && sched->splits[i - 1].hw_hoist_to == i - 2 &&
++            sched->splits[i - 2].backend_id == b && !sched->splits[i - 2].hw_pipelined) {
++            if (sched->hw_double_hoist == 1 || !split_has_flash_attn(&sched->splits[i - 2])) {
++                h = i - 2;
++            }
++        }
++        // verify no input tensor aliases an input of splits [h .. i-1]
++        for (int s = h; s < i && ok; s++) {
++            struct ggml_backend_sched_split * sp = &sched->splits[s];
++            for (int j = 0; j < split->n_inputs && ok; j++) {
++                for (int k = 0; k < sp->n_inputs; k++) {
++                    if (sp->inputs[k] == split->inputs[j]) {
++                        ok = false;
++                        break;
++                    }
++                }
++            }
++        }
++        if (!ok) {
++            continue;
++        }
++        int wait_p = -1;
++        for (int p = h - 1; p >= 0; p--) {
++            if (sched->splits[p].backend_id == b) {
++                wait_p = p;
++                break;
++            }
++        }
++        if (wait_p < 0 || (i - wait_p) >= 8) {
++            continue;
++        }
++        split->hw_pipelined = true;
++        split->hw_hoist_to = h;
++        split->hw_wait_split = wait_p;
++        sched->splits[wait_p].hw_record_event = true;
++        hw_pipe_count++;
++        if (h == i - 2) {
++            hw_double_hoist++;
++        }
++    }
++    if (getenv("GGML_SCHED_HW_DEBUG") != NULL && sched->n_splits > 3) {
++        fprintf(stderr, "[HWPIPE] n_splits=%d hw_pipelined=%d double_hoist=%d\n", sched->n_splits, hw_pipe_count, hw_double_hoist);
++        for (int i = 0; i < sched->n_splits && i < 16; i++) {
++            struct ggml_backend_sched_split * sp = &sched->splits[i];
++            const char * in0 = sp->n_inputs > 0 ? sp->inputs[0]->name : "-";
++            const char * op0 = sp->graph.n_nodes > 0 ? ggml_op_name(sp->graph.nodes[0]->op) : "-";
++            fprintf(stderr, "  split[%2d] b=%d nodes=%4d nin=%d hw=%d hoist=%2d wait=%2d rec=%d op0=%-12s in0=%s\n",
++                    i, sp->backend_id, sp->graph.n_nodes, sp->n_inputs, (int)sp->hw_pipelined,
++                    sp->hw_hoist_to, sp->hw_wait_split, (int)sp->hw_record_event, op0, in0);
++        }
++        fflush(stderr);
++    }
++
++    auto emit_split_inputs = [&](struct ggml_backend_sched_split * sp) {
++        for (int j = 0; j < sp->n_inputs; j++) {
+             assert(graph_copy->size > (graph_copy->n_nodes + 1));
+ 
+-            struct ggml_tensor * input = split->inputs[j];
++            struct ggml_tensor * input = sp->inputs[j];
+             const size_t input_id = hash_id(input);
+-            struct ggml_tensor * input_cpy = tensor_id_copy(input_id, split->backend_id, sched->cur_copy);
++            struct ggml_tensor * input_cpy = tensor_id_copy(input_id, sp->backend_id, sched->cur_copy);
+ 
+             // add a dependency to the input source so that it is not freed before the copy is done
+             struct ggml_tensor * input_dep = ggml_view_tensor(sched->ctx, input);
+@@ -1993,9 +2288,24 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+             graph_copy->nodes[graph_copy->n_nodes++] = input_dep;
+ 
+             // add a dependency to the input copy so that it is allocated at the start of the split
+-            sched->node_backend_ids[graph_copy->n_nodes] = split->backend_id;
++            sched->node_backend_ids[graph_copy->n_nodes] = sp->backend_id;
+             graph_copy->nodes[graph_copy->n_nodes++] = input_cpy;
+         }
++    };
++
++    for (int i = 0; i < sched->n_splits; i++) {
++        struct ggml_backend_sched_split * split = &sched->splits[i];
++
++        // add inputs to the graph copy so that they are allocated by ggml-alloc at the start of the split
++        if (!split->hw_pipelined) {
++            emit_split_inputs(split);
++        }
++        // hoist future pipelined host-weight copies targeting the start of split i
++        for (int k = i + 1; k < sched->n_splits && k <= i + 2; k++) {
++            if (sched->splits[k].hw_hoist_to == i) {
++                emit_split_inputs(&sched->splits[k]);
++            }
++        }
+ 
+         for (int j = split->i_start; j < split->i_end; j++) {
+             // add the scratch tensors first so that they are allocated before this node is computed
+@@ -2194,13 +2504,44 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+     }
+ 
+     // wait for the split backend to finish using the input before overwriting it
++    static const bool r9_async_c2g = getenv("GGML_R9_ASYNC_C2G") == NULL || atoi(getenv("GGML_R9_ASYNC_C2G")) != 0;
++    const bool skip_c2g_sync = r9_async_c2g &&
++        sched->events[split_backend_id][sched->cur_copy] == NULL &&
++        ggml_backend_dev_type(ggml_backend_get_device(split_backend)) != GGML_BACKEND_DEVICE_TYPE_CPU &&
++        ggml_backend_dev_type(ggml_backend_get_device(input_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU &&
++        !ggml_backend_sched_is_host_weight(input) &&
++        !(input->flags & GGML_TENSOR_FLAG_INPUT) &&
++        ggml_is_contiguous(input) && ggml_is_contiguous(input_cpy) &&
++        ggml_nbytes(input) > 0 && ggml_nbytes(input) <= 65536 &&
++        (ggml_nbytes(input) & 3) == 0 && (input_cpy->view_offs & 3) == 0 &&
++        split_backend->iface.cpy_tensor_async != NULL;
++
+     if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+         ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
+-    } else {
++    } else if (!(split->hw_pipelined && split->hw_wait_split >= 0) && !skip_c2g_sync) {
+         ggml_backend_synchronize(split_backend);
+     }
+ 
+-    if (sched->callback_copy != NULL && ggml_backend_sched_is_host_weight(input) &&
++    bool skip_cb = false;
++    if (split->hw_pipelined && sched->hw_skip_sparse_ratio > 0 && split->graph.n_nodes > 0) {
++        const struct ggml_tensor * node0 = split->graph.nodes[0];
++        if (node0->op == GGML_OP_MUL_MAT_ID && node0->src[0] == input_cpy && node0->src[2] != NULL) {
++            const int64_t n_expert = input->ne[2];
++            if (n_expert > 0 && ggml_nelements(node0->src[2]) >= (int64_t) sched->hw_skip_sparse_ratio * n_expert) {
++                skip_cb = true;
++            }
++        }
++    }
++
++    if (skip_cb) {
++        static int skip_log = 0;
++        if (getenv("GGML_SCHED_HW_DEBUG") != NULL && skip_log < 3) {
++            fprintf(stderr, "[HWPIPE] skip_cb fired for %s (ne2=%lld)\n", input->name, (long long)input->ne[2]);
++            fflush(stderr);
++            skip_log++;
++        }
++    }
++    if (!skip_cb && sched->callback_copy != NULL && ggml_backend_sched_is_host_weight(input) &&
+         sched->callback_copy(split_backend, input, input_cpy, &split->graph, sched->callback_copy_user_data)) {
+         return false;
+     }
+@@ -2284,12 +2625,20 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+     GGML_ASSERT(sched);
+     struct ggml_backend_sched_split * splits = sched->splits;
+ 
++    static const bool r9_batch_g2c = getenv("GGML_R9_BATCH_G2C") == NULL || atoi(getenv("GGML_R9_BATCH_G2C")) != 0;
++    static const bool r9_batch_input = getenv("GGML_R9_BATCH_INPUT") == NULL || atoi(getenv("GGML_R9_BATCH_INPUT")) != 0;
++
+     int prev_backend_id = -1;
++    int last_sync_split[GGML_SCHED_MAX_BACKENDS];
++    for (int b = 0; b < GGML_SCHED_MAX_BACKENDS; b++) {
++        last_sync_split[b] = -1;
++    }
+ 
+     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
+         struct ggml_backend_sched_split * split = &splits[split_id];
+         int split_backend_id = split->backend_id;
+         ggml_backend_t split_backend = sched->backends[split_backend_id];
++        const bool is_cpu_split = ggml_backend_dev_type(ggml_backend_get_device(split_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU;
+ 
+         // ensure the previous split's async work has completed before we start
+         // this split, the allocator may have reused buffer regions across splits
+@@ -2298,6 +2647,99 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+                 ggml_backend_event_synchronize(sched->events[prev_backend_id][sched->cur_copy]);
+             } else {
+                 ggml_backend_synchronize(sched->backends[prev_backend_id]);
++                last_sync_split[prev_backend_id] = split_id;
++            }
++        }
++
++        // batch un-prefetched GPU->CPU readbacks on CPU splits using get_tensor_async + single synchronize
++        bool batched_mask[GGML_SCHED_MAX_SPLIT_INPUTS];
++        bool any_batched_g2c = false;
++        if (r9_batch_g2c && is_cpu_split && sched->events[split_backend_id][sched->cur_copy] == NULL &&
++            split->n_inputs > 0 && split->n_inputs <= GGML_SCHED_MAX_SPLIT_INPUTS) {
++            bool sync_backend[GGML_SCHED_MAX_BACKENDS] = { false };
++            for (int input_id = 0; input_id < split->n_inputs; input_id++) {
++                batched_mask[input_id] = false;
++                struct ggml_tensor * input = split->inputs[input_id];
++                if (ggml_backend_sched_is_host_weight(input) || !sched->hv_tensor_requires_copy[hash_id(input)]) {
++                    continue;
++                }
++                if (input->flags & GGML_TENSOR_FLAG_INPUT) {
++                    continue;
++                }
++                bool is_pref = false;
++                if (split == &sched->splits[sched->prefetch_split]) {
++                    for (int pi = 0; pi < sched->n_prefetched; pi++) {
++                        if (sched->prefetched[pi] == input) {
++                            is_pref = true;
++                            break;
++                        }
++                    }
++                }
++                if (is_pref) {
++                    continue;
++                }
++                int src_bid = tensor_backend_id(input);
++                if (src_bid < 0 || src_bid == split_backend_id) {
++                    continue;
++                }
++                ggml_backend_t input_backend = sched->backends[src_bid];
++                struct ggml_tensor * input_cpy = tensor_copy(input, split_backend_id, sched->cur_copy);
++                if (input_backend->iface.get_tensor_async != NULL &&
++                    input_cpy != NULL && input_cpy->buffer != NULL &&
++                    ggml_backend_buffer_is_host(input_cpy->buffer) &&
++                    ggml_is_contiguous(input) && ggml_nbytes(input) > 0) {
++                    ggml_backend_tensor_get_async(input_backend, input, input_cpy->data, 0, ggml_nbytes(input));
++                    sync_backend[src_bid] = true;
++                    batched_mask[input_id] = true;
++                    any_batched_g2c = true;
++                }
++            }
++            if (any_batched_g2c) {
++                for (int b = 0; b < sched->n_backends; b++) {
++                    if (sync_backend[b]) {
++                        ggml_backend_synchronize(sched->backends[b]);
++                        last_sync_split[b] = split_id;
++                    }
++                }
++            }
++        }
++
++        // batch small (<= 1 MiB) GGML_TENSOR_FLAG_INPUT CPU->GPU copies per GPU split into one synchronize
++        bool batched_inp_mask[GGML_SCHED_MAX_SPLIT_INPUTS];
++        bool any_batched_inp = false;
++        if (r9_batch_input && !is_cpu_split && sched->events[split_backend_id][sched->cur_copy] == NULL &&
++            split_backend->iface.cpy_tensor_async != NULL &&
++            split->n_inputs > 0 && split->n_inputs <= GGML_SCHED_MAX_SPLIT_INPUTS) {
++            int n_flag_inp = 0;
++            for (int input_id = 0; input_id < split->n_inputs; input_id++) {
++                batched_inp_mask[input_id] = false;
++                struct ggml_tensor * input = split->inputs[input_id];
++                if ((input->flags & GGML_TENSOR_FLAG_INPUT) && !ggml_backend_sched_is_host_weight(input) &&
++                    sched->hv_tensor_requires_copy[hash_id(input)] &&
++                    ggml_nbytes(input) > 0 && ggml_nbytes(input) <= 1048576 && ggml_is_contiguous(input)) {
++                    n_flag_inp++;
++                }
++            }
++            if (n_flag_inp >= 2) {
++                ggml_backend_synchronize(split_backend);
++                last_sync_split[split_backend_id] = split_id;
++                for (int input_id = 0; input_id < split->n_inputs; input_id++) {
++                    struct ggml_tensor * input = split->inputs[input_id];
++                    if ((input->flags & GGML_TENSOR_FLAG_INPUT) && !ggml_backend_sched_is_host_weight(input) &&
++                        sched->hv_tensor_requires_copy[hash_id(input)] &&
++                        ggml_nbytes(input) > 0 && ggml_nbytes(input) <= 1048576 && ggml_is_contiguous(input)) {
++                        ggml_backend_t input_backend = ggml_backend_sched_get_tensor_backend(sched, input);
++                        struct ggml_tensor * input_cpy = tensor_copy(input, split_backend_id, sched->cur_copy);
++                        if (split_backend->iface.cpy_tensor_async(input_backend, split_backend, input, input_cpy)) {
++                            batched_inp_mask[input_id] = true;
++                            any_batched_inp = true;
++                        }
++                    }
++                }
++                if (any_batched_inp) {
++                    ggml_backend_synchronize(split_backend);
++                    last_sync_split[split_backend_id] = split_id;
++                }
+             }
+         }
+ 
+@@ -2305,6 +2747,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
+         bool host_read_pending = false;
+         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
++            if ((any_batched_g2c && batched_mask[input_id]) || (any_batched_inp && batched_inp_mask[input_id])) {
++                continue;
++            }
+             struct ggml_tensor * input = split->inputs[input_id];
+             if (!ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
+                 host_read_pending |= ggml_backend_sched_copy_input(sched, split, input);
+@@ -2313,10 +2758,14 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+         // the host data of async copies can be overwritten by later splits or by the user after this function returns
+         if (host_read_pending) {
+             ggml_backend_synchronize(split_backend);
++            last_sync_split[split_backend_id] = split_id;
+         }
+         // after the copies above, which may read host memory reused by the copies of the next split
+         // before the weights, whose copy callback may queue large uploads
+         ggml_backend_sched_prefetch_inputs(sched, split_id);
++        if (split->hw_pipelined && split->hw_wait_split >= 0 && split->hw_wait_split >= last_sync_split[split_backend_id]) {
++            ggml_backend_event_wait(split_backend, sched->hw_events[split_backend_id][split->hw_wait_split & 7]);
++        }
+         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+             struct ggml_tensor * input = split->inputs[input_id];
+             if (ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
+@@ -2329,6 +2778,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+             if (ec != GGML_STATUS_SUCCESS) {
+                 return ec;
+             }
++            if (split->hw_record_event && sched->hw_events[split_backend_id][split_id & 7] != NULL) {
++                ggml_backend_event_record(sched->hw_events[split_backend_id][split_id & 7], split_backend);
++                sched->hw_events_used[split_backend_id] = true;
++            }
+         } else {
+             // similar to ggml_backend_compare_graph_backend
+             for (int j0 = 0; j0 < split->graph.n_nodes; j0++) {
+@@ -2427,6 +2880,15 @@ ggml_backend_sched_t ggml_backend_sched_new(
+     sched->graph_inputs_capacity = GGML_SCHED_MAX_SPLIT_INPUTS;
+     sched->graph_inputs = (struct ggml_tensor **) calloc(sched->graph_inputs_capacity, sizeof(struct ggml_tensor *));
+ 
++    const char * GGML_SCHED_HW_PIPELINE = getenv("GGML_SCHED_HW_PIPELINE");
++    sched->hw_pipeline = GGML_SCHED_HW_PIPELINE ? atoi(GGML_SCHED_HW_PIPELINE) != 0 : true;
++    const char * GGML_SCHED_HW_ISOLATE_DOWN = getenv("GGML_SCHED_HW_ISOLATE_DOWN");
++    sched->hw_isolate_down = GGML_SCHED_HW_ISOLATE_DOWN ? atoi(GGML_SCHED_HW_ISOLATE_DOWN) != 0 : true;
++    const char * GGML_SCHED_HW_DOUBLE_HOIST = getenv("GGML_SCHED_HW_DOUBLE_HOIST");
++    sched->hw_double_hoist = GGML_SCHED_HW_DOUBLE_HOIST ? atoi(GGML_SCHED_HW_DOUBLE_HOIST) : 2;
++    const char * GGML_SCHED_HW_SKIP_SPARSE = getenv("GGML_SCHED_HW_SKIP_SPARSE");
++    sched->hw_skip_sparse_ratio = GGML_SCHED_HW_SKIP_SPARSE ? atoi(GGML_SCHED_HW_SKIP_SPARSE) : 24;
++
+     for (int b = 0; b < n_backends; b++) {
+         sched->backends[b] = backends[b];
+         sched->bufts[b] = bufts ? bufts[b] : ggml_backend_get_default_buffer_type(backends[b]);
+@@ -2440,6 +2902,11 @@ ggml_backend_sched_t ggml_backend_sched_new(
+             for (int c = 0; c < sched->n_copies; c++) {
+                 sched->events[b][c] = ggml_backend_event_new(backends[b]->device);
+             }
++        } else if (sched->hw_pipeline && props.caps.async && props.caps.events &&
++                   ggml_backend_dev_type(ggml_backend_get_device(backends[b])) != GGML_BACKEND_DEVICE_TYPE_CPU) {
++            for (int c = 0; c < 8; c++) {
++                sched->hw_events[b][c] = ggml_backend_event_new(backends[b]->device);
++            }
+         }
+     }
+ 
+@@ -2459,6 +2926,9 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
+         for (int c = 0; c < sched->n_copies; c++) {
+             ggml_backend_event_free(sched->events[b][c]);
+         }
++        for (int c = 0; c < 8; c++) {
++            ggml_backend_event_free(sched->hw_events[b][c]);
++        }
+         ggml_backend_event_free(sched->prefetch_events[b]);
+     }
+     ggml_gallocr_free(sched->galloc);
+@@ -2570,6 +3040,14 @@ void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
+     GGML_ASSERT(sched);
+     for (int i = 0; i < sched->n_backends; i++) {
+         ggml_backend_synchronize(sched->backends[i]);
++        if (sched->hw_events_used[i]) {
++            for (int c = 0; c < 8; c++) {
++                if (sched->hw_events[i][c] != NULL) {
++                    ggml_backend_event_synchronize(sched->hw_events[i][c]);
++                }
++            }
++            sched->hw_events_used[i] = false;
++        }
+     }
+     if (!sched->is_alloc) {
+         // if the graph is not already allocated, always use copy 0 after a synchronization
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 36223e0..9ae13ab 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -15531,6 +15531,23 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
+             return true;
+         }
+ 
++        static const bool r9_inline_c2g = getenv("GGML_R9_VK_INLINE_C2G") == nullptr || atoi(getenv("GGML_R9_VK_INLINE_C2G")) != 0;
++        const size_t nbytes = ggml_nbytes(src);
++        const size_t dst_off = vk_tensor_offset(dst) + dst->view_offs;
++        if (r9_inline_c2g && (backend_src == backend_dst || src_backend_synchronous) &&
++            nbytes > 0 && nbytes <= 65536 && (nbytes & 3) == 0 && (dst_off & 3) == 0) {
++            // Snapshot src->data synchronously into the compute command buffer via vkCmdUpdateBuffer
++            // so the caller may immediately reuse or free the CPU source allocation.
++            if (!ctx->transfer_ctx.expired()) {
++                ggml_vk_submit_transfer_ctx(ctx);
++            }
++            vk_context cpy_ctx = ggml_vk_get_compute_ctx(ctx);
++            ggml_vk_sync_buffers(ctx, cpy_ctx);
++            cpy_ctx->s->buffer->buf.updateBuffer(dst_buf->buffer, dst_off, nbytes, src->data);
++            ggml_vk_sync_buffers(ctx, cpy_ctx);
++            return true;
++        }
++
+         vk_context cpy_ctx;
+         if (ctx->device->async_use_transfer_queue) {
+             cpy_ctx = ggml_vk_get_transfer_ctx(ctx);
+@@ -15555,6 +15572,10 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
+         ctx->submit_pending = true;
+     }
+ 
++    static const bool r9_vk_fast_sync = getenv("GGML_R9_VK_FAST_SYNC") == nullptr || atoi(getenv("GGML_R9_VK_FAST_SYNC")) != 0;
++    const bool need_transfer_wait = ctx->device->async_use_transfer_queue && ctx->transfer_semaphore_last_submitted < ctx->transfer_semaphore.value;
++    bool fenced_directly = false;
++
+     vk_context compute_ctx;
+     vk_command_buffer* cmd_buf = nullptr;
+     if (do_transfer) {
+@@ -15573,6 +15594,9 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
+             ggml_vk_submit(compute_ctx, ctx->fence);
+             VK_CHECK(ctx->device->device.waitForFences({ ctx->fence }, true, UINT64_MAX), "synchronize waitForFences", ctx->device);
+             ctx->device->device.resetFences({ ctx->fence });
++        } else if (r9_vk_fast_sync && !need_transfer_wait) {
++            ggml_vk_submit(compute_ctx, ctx->fence);
++            fenced_directly = true;
+         } else {
+             ggml_vk_submit(compute_ctx, {});
+         }
+@@ -15582,7 +15606,9 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
+     if (ctx->submit_pending) {
+         if (ctx->device->serialize_submissions) {
+             ctx->submit_pending = false;
+-        } else if (ctx->device->async_use_transfer_queue && ctx->transfer_semaphore_last_submitted < ctx->transfer_semaphore.value) {
++        } else if (fenced_directly) {
++            // fence already attached to compute_ctx submission above
++        } else if (need_transfer_wait) {
+             vk::TimelineSemaphoreSubmitInfo tl_info{
+                 1, &ctx->transfer_semaphore.value,
+                 0, nullptr,
+@@ -16826,7 +16852,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+         }
+ 
+         // Signal the almost_ready fence when the graph is mostly complete (< 20% remaining)
+-        bool almost_ready = (cgraph->n_nodes - i) < cgraph->n_nodes / 5;
++        static const bool r9_vk_fast_sync = getenv("GGML_R9_VK_FAST_SYNC") == nullptr || atoi(getenv("GGML_R9_VK_FAST_SYNC")) != 0;
++        bool almost_ready = (!r9_vk_fast_sync || ctx->last_total_flops >= 1'000'000'000ULL) && ((cgraph->n_nodes - i) < cgraph->n_nodes / 5);
+         bool submit = (submitted_nodes >= ctx->device->max_nodes_per_submit) ||
+                       (flops_per_submit != 0 && batch_flops >= flops_per_submit) ||
+                       (i + ctx->num_additional_fused_ops >= last_node) ||

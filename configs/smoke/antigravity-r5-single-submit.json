@@ -1,0 +1,11 @@
+{
+ "name": "antigravity-r5-single-submit",
+ "kind": "cmd",
+ "args": [
+  "python",
+  "-u",
+  "C:/llm/builds/antigravity-hybrid-r5/r5_single_submit_smoke.py"
+ ],
+ "timeout_s": 900,
+ "note": "Round 5 single-submit per decode split (disabling flops_per_submit + almost_ready splitting on small decode graphs) + persistent descriptor cache A/B smoke."
+}

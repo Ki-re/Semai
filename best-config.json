@@ -1,0 +1,7 @@
+{
+ "config": "configs/best-r5.json",
+ "c1_decode": 26.4,
+ "prefill_4096": 547.1,
+ "prefill_16384": 710.2,
+ "since": "2026-12-06T04:54"
+}

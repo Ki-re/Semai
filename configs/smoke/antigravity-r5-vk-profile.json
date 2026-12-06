@@ -1,0 +1,11 @@
+{
+ "name": "antigravity-r5-vk-profile",
+ "kind": "cmd",
+ "args": [
+  "python",
+  "-u",
+  "C:/llm/builds/antigravity-hybrid/r5_profile.py"
+ ],
+ "timeout_s": 900,
+ "note": "Round 5 per-op GPU decode profiling on best-r2 (GGML_VK_PERF_LOGGER=1): subtracts 384-tok prefill+1 from prefill+65 for pure per-op decode GPU time and counts."
+}

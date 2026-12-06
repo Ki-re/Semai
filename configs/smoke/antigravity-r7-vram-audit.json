@@ -1,0 +1,10 @@
+{
+ "name": "antigravity-r7-vram-audit",
+ "kind": "cmd",
+ "args": [
+  "python",
+  "C:/llm/builds/antigravity-hybrid/r7_vram_audit.py"
+ ],
+ "timeout_s": 900,
+ "note": "Round 7 -v per-buffer VRAM breakdown audit on UD-IQ4_XS (ncmoe28/27, token_embd=CPU, draft ubatch 64) and Abliterated UD-Q4_K_M."
+}

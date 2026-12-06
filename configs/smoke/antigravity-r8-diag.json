@@ -1,0 +1,10 @@
+{
+ "name": "antigravity-r8-diag",
+ "kind": "cmd",
+ "args": [
+  "python",
+  "C:/llm/builds/antigravity-hybrid/r8_hwpipe_diag.py"
+ ],
+ "timeout_s": 400,
+ "note": "2-minute diagnostic of hwpipe split structure, skip_cb firing, Vulkan transfer queue, and async vs disable_async."
+}

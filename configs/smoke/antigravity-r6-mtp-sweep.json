@@ -1,0 +1,10 @@
+{
+ "name": "antigravity-r6-mtp-sweep",
+ "kind": "cmd",
+ "args": [
+  "python",
+  "C:/llm/builds/antigravity-hybrid/r6_mtp_sweep.py"
+ ],
+ "timeout_s": 2400,
+ "note": "Round 6 MTP depth (1/2/3), p_min confidence cutoff, draft KV q4_0, and draft n_ubatch 512 sweep on best-r2 (128K ctx, reps=3, thinking off)."
+}

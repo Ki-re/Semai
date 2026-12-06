@@ -1,0 +1,10 @@
+{
+ "name": "antigravity-r7-build-vk",
+ "kind": "cmd",
+ "args": [
+  "python",
+  "C:/llm/builds/antigravity-hybrid/r7_build_sparsevram.py"
+ ],
+ "timeout_s": 300,
+ "note": "Build ggml-vulkan.dll skipping 234 MiB full-cache FP16 KV dequant on sparse FA (KV >= 2*n_kv_max) and stage into C:/llm/builds/antigravity-r7-sparsevram/."
+}

@@ -1,0 +1,11 @@
+{
+ "name": "antigravity-r5-build-smoke",
+ "kind": "cmd",
+ "args": [
+  "python",
+  "-u",
+  "C:/llm/builds/antigravity-hybrid-r5/r5_build_and_smoke.py"
+ ],
+ "timeout_s": 1200,
+ "note": "Round 5 incremental build of ggml-vulkan.dll (sparse-fa + env-gated Lever 1 dispatch/descriptor-cache/no-almost-ready and Lever 2 RDNA2 Wave32 + rm_id=4 + DMMV_WG_SIZE_LARGE) + controlled 9-case A/B decode smoke with greedy SHA-256 verification."
+}

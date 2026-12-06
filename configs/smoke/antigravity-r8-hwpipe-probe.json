@@ -1,0 +1,10 @@
+{
+ "name": "antigravity-r8-hwpipe-probe",
+ "kind": "cmd",
+ "args": [
+  "python",
+  "C:/llm/builds/antigravity-hybrid/r8_hwpipe_probe.py"
+ ],
+ "timeout_s": 1200,
+ "note": "Round 8 exact-token (128, 256, 512, 1024, 2048, 4096) TTFT/prefill, startup (--load-mode none cold/warm, --lazy-mode off), and double-buffered host-weight upload/compute overlap probe on best-r3."
+}
