@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 212 64" width="212" height="64" role="img" aria-label="Semai">
+  <style>
+    .semai-wordmark {
+      fill: #11161F;
+      font-family: system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+      font-size: 36px;
+      font-weight: 700;
+      letter-spacing: -0.8px;
+    }
+    @media (prefers-color-scheme: dark) {
+      .semai-wordmark { fill: #F1F5F9; }
+    }
+  </style>
+  <rect width="64" height="64" rx="14" fill="#11161F"/>
+  <g fill="#475874">
+    <rect x="8" y="25" width="6" height="6" rx="1.5"/>
+    <rect x="8" y="33" width="6" height="6" rx="1.5"/>
+    <rect x="8" y="41" width="6" height="6" rx="1.5"/>
+    <rect x="16" y="17" width="6" height="6" rx="1.5"/>
+    <rect x="16" y="25" width="6" height="6" rx="1.5"/>
+    <rect x="16" y="33" width="6" height="6" rx="1.5"/>
+    <rect x="24" y="17" width="6" height="6" rx="1.5"/>
+    <rect x="24" y="33" width="6" height="6" rx="1.5"/>
+    <rect x="24" y="41" width="6" height="6" rx="1.5"/>
+    <path d="M32 17 L44 24 V27 L32 21 Z"/>
+    <path d="M32 47 L44 40 V37 L32 43 Z"/>
+    <rect x="49" y="17" width="4" height="4" rx="1"/>
+    <rect x="49" y="43" width="4" height="4" rx="1"/>
+    <rect x="46" y="21" width="10" height="22" rx="2.5"/>
+  </g>
+  <g fill="#F46A3A">
+    <rect x="8" y="17" width="6" height="6" rx="1.5"/>
+    <rect x="16" y="41" width="6" height="6" rx="1.5"/>
+    <rect x="24" y="25" width="6" height="6" rx="1.5"/>
+    <path d="M32 27 L49 29.5 V34.5 L32 37 Z"/>
+    <rect x="48" y="26" width="6" height="12" rx="1.5"/>
+  </g>
+  <text x="80" y="44" class="semai-wordmark">Semai</text>
+</svg>

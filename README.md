@@ -1,3 +1,5 @@
+<img src="assets/logo-wordmark.svg" alt="Semai" height="64">
+
 # Semai
 
 Speeding up local inference of Qwen4-35B-A3B (MoE, 256 experts, top-8) with llama.cpp on an
