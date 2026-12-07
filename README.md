@@ -1,52 +1,85 @@
-<img src="assets/logo-wordmark.svg" alt="Semai" height="64">
+<div align="center">
+
+<img src="assets/logo.svg" alt="Semai" width="96" height="96">
 
 # Semai
 
-Speeding up local inference of Qwen4-35B-A3B (MoE, 256 experts, top-8) with llama.cpp on an
-**AMD Radeon RX 6700 XT 12 GB** (RDNA2, gfx1031, Vulkan) plus a desktop CPU with dual-channel DDR4.
-The model does not fit in VRAM, so most routed experts run on the CPU. Decode is memory-bound on
-both sides.
+Faster local inference of **Qwen4-35B-A3B** (MoE, 256 experts, top-8) with llama.cpp on an
+**AMD Radeon RX 6700 XT 12 GB** (RDNA2, gfx1031, Vulkan) and a desktop CPU with dual-channel DDR4.
 
-This repo is a sanitized snapshot of a private lab notebook. One orchestrating agent plans the
-work, and coding agents from several vendors build and measure it. Every change goes through the
-same harness (`lab.py`) on one GPU lock and must pass a control/candidate/control A/B and a
-quality gate.
+The model does not fit in VRAM, so most routed experts run on the CPU.
+Decode is memory-bound on both sides.
+A fast model that gives bad answers is useless, so every speed change is also checked for answer quality.
 
-## Results so far (Qwen4-35B-A3B UD-IQ4_XS, 128K context)
+## Speed and quality at a glance
 
-| | Baseline (stock llama.cpp b12987) | Now (`configs/best-r5.json`) |
-|---|---:|---:|
-| Decode, 1 client | 21.4 tok/s | 26.4 tok/s |
-| Prefill, 4K prompt | 495 tok/s | ~547 tok/s |
-| Prefill, 16K prompt | 280 tok/s | ~710 tok/s |
-| Prefill, 64K prompt | ~82 tok/s | ~730 tok/s |
-| 120K prompt | crashed (GPU timeout) | works, no shared-memory spill |
+| Model | Setup | Decode (tok/s) | Prefill 4K | Prefill 16K | Quality (eval v2) |
+|---|---|---:|---:|---:|---:|
+| Qwen4-35B-A3B UD-IQ4_XS | stock llama.cpp b12987 | 21.4 | 495 | 280 | pending |
+| Qwen4-35B-A3B UD-IQ4_XS | **best-r5** | **26.4** (+23%) | **547** (+11%) | **710** (+154%) | **41/50** (82%) |
+| Abliterated UD-Q4_K_M | stock llama.cpp b12987 | 18.6 | 306 | 189 | pending |
+| Abliterated UD-Q4_K_M | **abl-best-r4** | **26.4** (+42%) | **481** (+57%) | **562** (+197%) | pending |
 
-The abliterated Q4_K_M variant went from 18.6 to 26.4 tok/s decode.
+Eval v2 has 50 problems: 30 AIME 2024/25 math problems and 20 hard coding tasks. Greedy, thinking on,
+16K-token budget. On best-r5, math scores 27/30 and code scores 14/20, with a median of 1,273 tokens per answer.
+The "pending" cells run when the lab next has the GPU.
 
-## What changed
+All numbers are at 128K context, 1 client, with the same prompts. Before the work, a 120K-token prompt
+crashed with a GPU timeout. Now it completes without spilling into shared memory.
 
-- `patches/sparse-fa.patch`: sparse flash-attention path for Vulkan. It fixes the long-prompt
-  GPU timeout and gives most of the prefill gain.
-- `patches/hwpipe.patch`: overlaps host-weight upload with compute during prefill.
-- `patches/r9-decode-overlap.patch`: batches syncs and overlaps the shared expert during decode.
-- `patches/combined.patch`: the two overlaps together, with review fixes and no VRAM spill.
-- Runtime flags: MTP self-speculation depth 1, draft KV in q4_0, `--spec-draft-n-ubatch 256`
-  (frees ~1.1 GB VRAM, so two more expert layers fit on the GPU), `KMP_BLOCKTIME=1`.
-- `launchers/`: the PowerShell launchers in daily use.
+## Progression
 
-Being tested: `patches/hotexperts.patch`, a static hot-expert VRAM cache. Route statistics show
-that the top 20% of experts in the median layer carry 63.7% of decode routes. Rejected
-experiments are kept in `PLAN.md` with their numbers.
+### Qwen4-35B-A3B UD-IQ4_XS
 
-## Layout
+| Round | Change | Decode | Prefill 4K | Prefill 16K | Output vs previous |
+|---|---|---:|---:|---:|---|
+| baseline | stock build, MTP depth 1, `--n-cpu-moe 32` | 21.4 | 495 | 280 | — |
+| r1 | `KMP_BLOCKTIME=1` (OpenMP threads stop spinning) | 22.4 | 497 | 280 | identical |
+| r2 | sparse flash-attention for Vulkan (`patches/sparse-fa.patch`) | 22.7 | 496 | 649 | identical |
+| r3 | draft KV in q4_0 + small draft ubatch frees ~1.1 GB, so `--n-cpu-moe 28` | 23.3 | 508 | 662 | same weights, small numeric drift |
+| r4 | prefill upload/compute overlap (`patches/hwpipe.patch`) | 24.0 | 555 | 724 | identical |
+| r5 | decode sync batching + shared-expert overlap, no VRAM spill (`patches/combined.patch`) | **26.4** | 547 | 710 | identical |
 
-- `PLAN.md`: the main log. It holds the state, the backlog, every round and every verdict.
-- `THEORY.md`: bandwidth ceilings, projections and routing analysis.
-- `logs/agents/*.md`: each agent's own log.
-- `configs/`: every measured configuration. `best-config.json` points to the current best.
-- `ledger.jsonl`, `verdicts.jsonl`, `gates.jsonl`, `quality.jsonl`: raw results.
-- `lab.py` (harness, A/B, queue runner), `gate.py` (greedy and needle gates),
-  `quality_eval.py` (Branch Q accuracy eval), `evals/` (eval sets).
+### Abliterated UD-Q4_K_M
+
+| Round | Change | Decode | Prefill 4K | Prefill 16K |
+|---|---|---:|---:|---:|
+| baseline | stock build | 18.6 | 306 | 189 |
+| abl-r2 | sparse-FA build + tuned offload | 22.5 | 317 | 366 |
+| abl-r3 | draft KV q4_0, `--n-cpu-moe 29`, ubatch 768 | 23.3 | 403 | 472 |
+| abl-r4 | combined build, ubatch 1536 | **26.4** | **481** | **562** |
+
+## Quality experiments
+
+| Config | Eval v1 (40, saturated) | Eval v2 (50) | Verdict |
+|---|---:|---:|---|
+| best-r4 / best-r5 | 38/40 | 41/50 | reference |
+| Looped layers 12-27, T=2 | 38/40 | 40/50 | no gain, slower |
+| Looped layers 12-27, T=3 | 39/40 | 41/50 | no gain, slower |
+
+Next for quality: reasoning budget, sampler settings and a better quant at the same size (GSQ-RCO 3.25 bpw).
+
+## Method
+
+Every change goes through one harness (`lab.py`) holding a single GPU lock.
+To be adopted, a candidate must beat **both** controls in a control/candidate/control A/B by at least 2%,
+with no other metric more than 3% worse. Gains over 15% are repeated.
+Then it must pass a gate: greedy output on 6 prompts, plus needle retrieval at 64K and 120K.
+One orchestrating agent plans the work. Coding agents from several vendors build, review and measure it.
+
+## Repository layout
+
+| Path | Contents |
+|---|---|
+| `patches/` | llama.cpp b12987 patches (apply in order: sparse-fa, combined; hotexperts is under test) |
+| `launchers/` | PowerShell launchers in daily use |
+| `configs/` | every measured configuration. `best-config.json` points to the current best |
+| `PLAN.md` | the main log: state, backlog, every round and verdict, including rejected ideas |
+| `THEORY.md` | bandwidth ceilings, projections, routing analysis |
+| `logs/agents/` | each agent's own log |
+| `*.jsonl` | raw results: ledger, verdicts, gates, quality |
+| `lab.py`, `gate.py`, `quality_eval.py`, `evals/` | harness, gates, quality eval and eval sets |
 
 Host details other than the GPU are generalized in this snapshot.
+
+</div>

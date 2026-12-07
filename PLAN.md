@@ -500,3 +500,7 @@ Extensa is a from-scratch C++20/CUDA engine for Qwen4-35B-A3B on an 8 GB RTX 506
 - github.com/Ki-re/Semai is created as PRIVATE. The initial snapshot is pushed, with the commit author set to the GitHub noreply address.
 - To re-publish after each accepted round: `python publish.py`, review the diff, then `git -C ..\Semai commit -am "<round>" && git -C ..\Semai push`. Do not change the visibility until the user says so.
 - Logo: the side task was sent to Antigravity (no GPU). It writes assets/logo.svg and assets/logo-wordmark.svg in Semai. I review them, then commit them and add them to the README.
+
+## 2026-12-07 — User request: README speed-vs-quality for both models; cat logo
+- The Semai README is now centered. It has the speed/quality table and the round-by-round progression for the classic and abliterated models. The logo is icon-only; Antigravity is redrawing it as an abstract cat.
+- **On the next go, queue Branch Q v2 evals (50 items, about 1.5-2 h each) to fill the README's "pending" cells:** (1) the classic stock baseline (configs/qwen4-base-server.json), (2) the abliterated stock baseline (configs/abl-base-server.json), (3) abl-best-r4. Order: abl-best-r4 first, since it is the user's daily abliterated profile. Then run publish.py and update the README table.
