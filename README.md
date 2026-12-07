@@ -15,14 +15,15 @@ A fast model that gives bad answers is useless, so every speed change is also ch
 
 | Model | Setup | Decode (tok/s) | Prefill 4K | Prefill 16K | Quality (eval v2) |
 |---|---|---:|---:|---:|---:|
-| Qwen4-35B-A3B UD-IQ4_XS | stock llama.cpp b12987 | 21.4 | 495 | 280 | pending |
+| Qwen4-35B-A3B UD-IQ4_XS | stock llama.cpp b12987 | 21.4 | 495 | 280 | 41/50 (82%) |
 | Qwen4-35B-A3B UD-IQ4_XS | **best-r5** | **26.4** (+23%) | **547** (+11%) | **710** (+154%) | **41/50** (82%) |
 | Abliterated UD-Q4_K_M | stock llama.cpp b12987 | 18.6 | 306 | 189 | pending |
 | Abliterated UD-Q4_K_M | **abl-best-r4** | **26.4** (+42%) | **481** (+57%) | **562** (+197%) | pending |
 
 Eval v2 has 50 problems: 30 AIME 2024/25 math problems and 20 hard coding tasks. Greedy, thinking on,
-16K-token budget. On best-r5, math scores 27/30 and code scores 14/20, with a median of 1,273 tokens per answer.
-The "pending" cells run when the lab next has the GPU.
+16K-token budget. Same score before and after the speed work: stock 41/50 (math 29/30, code 12/20) vs best-r5 41/50 (math 27/30, code 14/20),
+within the noise of a 50-item set. The median answer took 74.5 s on the stock build and 47.0 s on best-r5 (37% less time).
+The abliterated "pending" cells are queued.
 
 All numbers are at 128K context, 1 client, with the same prompts. Before the work, a 120K-token prompt
 crashed with a GPU timeout. Now it completes without spilling into shared memory.

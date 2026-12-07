@@ -504,3 +504,20 @@ Extensa is a from-scratch C++20/CUDA engine for Qwen4-35B-A3B on an 8 GB RTX 506
 ## 2026-12-07 — User request: README speed-vs-quality for both models; cat logo
 - The Semai README is now centered. It has the speed/quality table and the round-by-round progression for the classic and abliterated models. The logo is icon-only; Antigravity is redrawing it as an abstract cat.
 - **On the next go, queue Branch Q v2 evals (50 items, about 1.5-2 h each) to fill the README's "pending" cells:** (1) the classic stock baseline (configs/qwen4-base-server.json), (2) the abliterated stock baseline (configs/abl-base-server.json), (3) abl-best-r4. Order: abl-best-r4 first, since it is the user's daily abliterated profile. Then run publish.py and update the README table.
+
+## 2026-12-07 03:04 — RESUMED (user: the PC is ours; close what is not needed)
+- Closed the game client, chat, LM Studio, the updater/sync helpers and two stale grep pipelines. The zombie llama-servers (33916, 6348) still need a reboot.
+- Retired the held queue items 30/40 (stale: their control was best-r2). Released gpu.lock. The runner (pid 16060) picked up the work.
+- Queue: 51 abl-best-r4, 52 abl stock baseline, 53 classic stock baseline (quality v2, for the README's pending cells).
+- Antigravity has round 13 (hotexperts build, then flag-off identity check, hot-set sweep, gate and A/B; jobs named 06-*). Codex returns 2026-12-10; Copilot has no quota left.
+
+## 2026-12-07 03:10 — Evals 51/52 (abliterated) failed at load: VRAM out of memory
+- Both died in about 40 s: "ErrorOutOfDeviceMemory" while creating the MTP context. Their records in quality.jsonl say 0/50, but no items ran; they are failures, not scores.
+- Cause: other processes hold ~4 GB of dedicated VRAM: dwm 3.1 GB (abnormal; probably left over from the game client), other desktop apps 0.7 GB, and Radeon Software 1.9 GB (stopped; it restarted without the buffer). abl-best-r4 needs ~11.3 GB.
+- 53 (the classic baseline, ncmoe 32) fits and is running. 51/52 are re-queued as 54/55. A sign-out or reboot would reset dwm and clear the zombies; that needs the user's OK.
+- The same pressure affects r13 speed numbers. Antigravity has been told to check dedicated VRAM before any timing run.
+
+## 2026-12-07 05:44 — Quality v2: classic stock baseline 41/50 = best-r5
+- qwen4-base-server: 41/50 (math 29, code 12), median 1,162 tokens, median generation 74.5 s. best-r5: 41/50 (math 27, code 14), 1,273 tokens, 47.0 s.
+- The speed work did not cost accuracy (equal totals; per-kind moves are within n=50 noise). Median time per answer fell 37%. The baseline ran with dwm holding ~3 GB of VRAM, so its time is slightly pessimistic.
+- README updated. Next: r13 sweep (running), then the abliterated evals 54/55.
