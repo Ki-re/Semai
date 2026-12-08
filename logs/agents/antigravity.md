@@ -778,3 +778,17 @@ Why NOT stock dynamic `llama_moe_cache` (`--moe-cache-mib` + `--moe-cache-cpu-sh
 
 - **Side task — Semai logo (`2026-12-06 22:02`, no GPU):** Created standalone flat SVGs `%USERPROFILE%\Documents\GitHub\Semai\assets\logo.svg` (`1,448 B`, `64x64`, 3 colors `#11161F`/`#475874`/`#F46A3A`) and `logo-wordmark.svg` (`1,648 B`, `212x64`, horizontal icon + `"Semai"`).
   Concept: a 3x4 MoE expert cell matrix (9 cool slate cold cells, 3 lit ember-coral hot cells) squeezed through a narrow converging funnel into a compact glowing chip core.
+- **Side task — Semai logo v2 (`2026-12-07`, no GPU):** Replaced `%USERPROFILE%\Documents\GitHub\Semai\assets\logo.svg` (`637 B`, flat geometric abstract cat icon with two lit ember-coral eye cells) and removed `logo-wordmark.svg`.
+
+### 4. Round 13 Build, Flag-Off Validation, and VRAM Pressure Block (`2026-12-07 03:14–06:03`)
+- **Build & hybrid staging (`03:14–03:17`):** Compiled `sparse-fa.patch + combined.patch + hotexperts.patch` cleanly on first try (`BUILD_EXIT=0`, `C:\llm\builds\antigravity-src\build-r13-hotexperts.log`), staged hybrid MSVC-CPU build into `C:\llm\builds\antigravity-r13-hotexperts\` (preserving stock MSVC `ggml-cpu-haswell.dll` + `libomp.dll`, excluding `ggml-cpu.dll`), restored `C:\llm\builds\antigravity-src\llama-b12987` to `HEAD + sparse-fa.patch`, and queued `queue/06-antigravity-r13-1-sweep.json`.
+- **Flag-OFF greedy 6/6 identity check (`05:44–05:46`) — PASS:**
+  - `flag_off` (`--n-cpu-moe 28`, no `--hot-experts`, exact `best-r5` CLI) matched `runs/gate-antigravity-r6-mtp-ncmoe28-greedy.json` **6/6 bit-identical (`exact=True`)**:
+    - `p0`: `26.23 tok/s` (`9f8a1cdd72941efa`), `p1`: `25.70` (`8ba5ffdaf47e9892`), `p2`: `24.42` (`9276bd0625aa4596`), `p3`: `25.57` (`2dfa49f8fd97d904`), `p4`: `27.18` (`8e4444505447c61e`), `p5`: `24.26` (`ec1e800dabc6b735`).
+    - Median `c1` decode = **`25.64 tok/s`**, MTP draft acceptance `0.69–0.92`, `0` changed-size graph reallocs.
+- **VRAM pressure failure on `flag_off` (`best-r5`) 4K prefill (`05:46–06:03`) — BLOCKED ON REBOOT:**
+  - Immediately after eval 53 exited (`05:44:44`), idle VRAM sampled `1.568 GB` ded / `0.896 GB` shared, but `dwm.exe` (`pid 36232`) reclaimed **`3.03 GB` ded + `0.70 GB` shared** and `other desktop apps` (`pid 28244`) held **`0.66 GB` ded** (`~4.25 GB` total non-llama dedicated VRAM on the 12 GB RX 6700 XT, leaving `~7.75 GB`).
+  - During `flag_off`'s 4K prefill (`2921` tokens, `-ub 2048`), `llama-server.exe` (`pid 22388`, `9.23 GB` ded) spilled heavily (`prompt processing, n_tokens = 864, t = 8.62 s / 100.20 tok/s` vs normal `~547 tok/s`) and triggered Windows TDR (`vk::Queue::submit: ErrorDeviceLost` at `1.55.218` in `C:\llm\builds\antigravity-r13-hotexperts\sweep_logs\flag_off.log`).
+  - `pid 22388` became an unkillable driver zombie pinning **`9.23 GB` dedicated VRAM** (`3.81 GB` RAM). Subsequent arms `hot_2416` (`pid 39232`) and `hot_2816` (`pid 21304`) hung inside Vulkan/model init (also unkillable driver zombies at ~`197 MB` RAM each).
+  - Stopped `r13_sweep.py` (`pid 12248`) before it could spawn `hot_3072`; `lab.py runner` (`pid 16060`) reclaimed the stale lock and safely parked `54` on `llama process running outside the lock, waiting 60 s`.
+  - Hardened `C:\llm\builds\antigravity-r13-hotexperts\r13_sweep.py` to fail fast on SSE error frames and abort remaining arms if any non-listed `llama-*` process remains alive after `stop_server`. Ready to re-queue `06-antigravity-r13-1-sweep.json` (or 2416/2816/3072 sweep + 120K gate + formal A/B) once VRAM/driver is reset.

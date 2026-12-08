@@ -17,13 +17,18 @@ A fast model that gives bad answers is useless, so every speed change is also ch
 |---|---|---:|---:|---:|---:|
 | Qwen4-35B-A3B UD-IQ4_XS | stock llama.cpp b12987 | 21.4 | 495 | 280 | 41/50 (82%) |
 | Qwen4-35B-A3B UD-IQ4_XS | **best-r5** | **26.4** (+23%) | **547** (+11%) | **710** (+154%) | **41/50** (82%) |
-| Abliterated UD-Q4_K_M | stock llama.cpp b12987 | 18.6 | 306 | 189 | pending |
-| Abliterated UD-Q4_K_M | **abl-best-r4** | **26.4** (+42%) | **481** (+57%) | **562** (+197%) | pending |
+| Abliterated UD-Q4_K_M | stock llama.cpp b12987 | 18.6 | 306 | 189 | 41/50 (82%)¹ |
+| Abliterated UD-Q4_K_M | **abl-best-r4** | **26.4** (+42%) | **481** (+57%) | **562** (+197%) | 38/50 (76%) |
 
 Eval v2 has 50 problems: 30 AIME 2024/25 math problems and 20 hard coding tasks. Greedy, thinking on,
 16K-token budget. Same score before and after the speed work: stock 41/50 (math 29/30, code 12/20) vs best-r5 41/50 (math 27/30, code 14/20),
 within the noise of a 50-item set. The median answer took 74.5 s on the stock build and 47.0 s on best-r5 (37% less time).
-The abliterated "pending" cells are queued.
+Abliterated: stock 41/50 (math 26/30, code 15/20) vs abl-best-r4 38/50 (math 27/30, code 11/20). The 3-point gap is noise:
+9 problems flip, 6 one way and 3 the other (sign test p ≈ 0.5). The stock model itself flips code-v2-01 (right in 540 tokens, wrong
+in 527) when only two more expert layers move to the CPU, so tiny numeric differences between setups change individual answers.
+
+¹ Measured with `-c 32768` instead of 131072: at the full context the stock abliterated setup runs out of VRAM during long answers.
+Every eval prompt plus its 16K answer fits in 32K, so the answers are unaffected, but its answer times are not comparable.
 
 All numbers are at 128K context, 1 client, with the same prompts. Before the work, a 120K-token prompt
 crashed with a GPU timeout. Now it completes without spilling into shared memory.

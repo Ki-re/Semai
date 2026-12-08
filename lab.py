@@ -26,7 +26,18 @@ import csv, io, json, os, signal, statistics, subprocess, sys, threading, time, 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOCK = os.path.join(HERE, "gpu.lock")
 WAIT = os.path.join(HERE, "gpu.waiters")  # workers waiting for the lock; the orchestrator queue yields to them
-PORT = 8090
+def _free_port(first=8090, n=20):
+    """First port nobody LISTENs on. A llama-server that hangs in the driver keeps its socket open
+    (2026-12-07: ghosts on 8090 answered no health checks, so eval 61 timed out), so never assume 8090."""
+    try:
+        out = subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True, text=True).stdout
+    except OSError:
+        return first
+    busy = {l.split()[1].rsplit(":", 1)[1] for l in out.splitlines() if "LISTENING" in l and len(l.split()) > 1}
+    return next((p for p in range(first, first + n) if str(p) not in busy), first)
+
+
+PORT = _free_port()
 YIELD_MAX_S = 600  # the orchestrator queue yields to worker jobs for at most this long per item
 MIN_GAIN = 1.02  # candidate must beat the mean of the controls by >= 2% (A/A control spread was up to ~5%)
 NOISY_CPU = 12.0  # % of the whole CPU used by non-llama processes during a run
