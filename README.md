@@ -62,8 +62,28 @@ crashed with a GPU timeout. Now it completes without spilling into shared memory
 | best-r4 / best-r5 | 38/40 | 41/50 | reference |
 | Looped layers 12-27, T=2 | 38/40 | 40/50 | no gain, slower |
 | Looped layers 12-27, T=3 | 39/40 | 41/50 | no gain, slower |
+| best-r5 + n-gram drafting (`ngram-mod`) | — | 37/50 | probable small cost, opt-in only |
+| same, drafts capped at 16 tokens | — | 39/50 | probable small cost, opt-in only |
 
 Next for quality: reasoning budget, sampler settings and a better quant at the same size (GSQ-RCO 3.25 bpw).
+
+## Opt-in: code-edit profile
+
+Adding n-gram drafting next to MTP (`--spec-type draft-mtp,ngram-mod`) reuses text already in the context.
+When the model returns a file with a small edit, most of the answer is copied, and decode goes from **27.4 to 61.4 tok/s (+122%)**.
+On general prompts it changes nothing (+0.4%, noise), and VRAM is the same. Greedy output on the 6 gate prompts is identical.
+Over long reasoning chains, though, the large draft batches change the numerics: eval v2 scored 37/50 (drafts capped at 16 tokens:
+39/50, +43% on code edits) against 40–41 for every other setup of this model. One problem that every other setup solves
+fails in both n-gram runs. So it stays an opt-in profile for code editing, not the default.
+
+## Tried and rejected
+
+| Idea | Result |
+|---|---|
+| Static hot-expert cache (frequent experts of every layer in VRAM, the rest on the CPU) | −25% decode: every layer now waits on the CPU |
+| Same, only in the CPU layers, with a scheduler overlap fix | −12% decode, flat from 256 to 384 hot experts: overhead-bound |
+| Re-quantize the dense Q8_0 tensors to free VRAM | Q5_K: KLD 0.063, top-1 89.9% (as bad as a 3-bit quant); Q6_K: KLD 0.040 |
+| 3-bit quants (IQ3_XXS, Q3_K_XL) to fit more experts on the GPU | slower (CPU dequant cost) and KLD 0.07–0.10 |
 
 ## Method
 

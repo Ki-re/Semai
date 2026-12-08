@@ -255,9 +255,13 @@ def run_server(cfg):
         tmp = os.path.join(HERE, "runs", name + ".bench.json")
         json.dump(bcfg, open(tmp, "w"))
         cwd = os.getcwd(); os.chdir(os.path.join(HERE, "runs"))  # vendor bench appends to runs/ledger.jsonl
+        panel = vb.PROMPTS[:]
+        if cfg.get("prompts_file"):  # optional workload-specific panel, e.g. code edits for n-gram drafting
+            vb.PROMPTS[:] = json.load(open(os.path.join(HERE, cfg["prompts_file"]), encoding="utf-8"))
         try:
             res = vb.run(tmp, long_ctx=cfg.get("long"), skip_cn=True, reps=cfg.get("reps", 6))
         finally:
+            vb.PROMPTS[:] = panel
             os.chdir(cwd)
         res["startup_s"] = startup
         if timed_out.is_set():

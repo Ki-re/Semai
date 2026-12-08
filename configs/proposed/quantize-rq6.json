@@ -1,0 +1,11 @@
+{
+ "kind": "cmd",
+ "name": "quantize-rq6",
+ "timeout_s": 1800,
+ "args": [
+  "cmd",
+  "/c",
+  "C:/llm/llama/llama-quantize.exe --allow-requantize --keep-split --tensor-type-file C:/llm/qwen4/UD-IQ4_XS-rq6/types_rq6.txt C:/llm/qwen4/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf C:/llm/qwen4/UD-IQ4_XS-rq6/Qwen4-35B-A3B-UD-IQ4_XS-rq6.gguf Q4_K_M 6 > C:/llm/qwen4/UD-IQ4_XS-rq6/quantize.log 2>&1"
+ ],
+ "note": "rq6: dense Q8_0->Q6_K only (-191 MiB), experts untouched."
+}

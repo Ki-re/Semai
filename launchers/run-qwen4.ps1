@@ -11,6 +11,9 @@
 # 2026-12-05 best-r4: hwpipe build (CPU/GPU overlap in prefill) => prefill 4K +10%, 16K 724 tok/s; greedy identical.
 $env:KMP_BLOCKTIME = "1"
 # 2026-12-06 best-r5: combined build (prefill overlap without spill + decode overlap + review fixes) => ~26 tok/s decode, 11.1 GB VRAM.
+# 2026-12-08 opt-in code-edit profile: --spec-type draft-mtp,ngram-mod => returning a file with small edits 27 -> 61 tok/s
+# (+122%), general prompts unchanged, same VRAM. Probable small quality cost on long reasoning (37/50 vs 41/50 on the hard set);
+# middle ground: add --spec-ngram-mod-n-max 16 --spec-ngram-mod-n-min 4 (+43%, 39/50). Default below stays MTP-only.
 & "$PSScriptRoot\llama-combined\llama-server.exe" `
   -m "$PSScriptRoot\qwen4\UD-IQ4_XS\Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf" `
   --mmproj "$PSScriptRoot\qwen4\mmproj-F16.gguf" --no-mmproj-offload `

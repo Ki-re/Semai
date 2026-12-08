@@ -548,3 +548,75 @@ Extensa is a from-scratch C++20/CUDA engine for Qwen4-35B-A3B on an 8 GB RTX 506
 - 23:05 -fit off FIXES the hot-experts hang: hot_2416 loaded in 19 s ("hot-experts split 40 layers: 2416 hot (3926 MiB Vulkan0), 7824 cold (12714 MiB Vulkan_Host)"). The bug is only in common_fit's dry run with --hot-experts (patch todo: skip or handle hot plans in fit). My poll loop matched a stale "FINAL R13" line, so I killed the working probe after 1 min; the runner's stale-lock reclaim then left ghost 11408 (port 8092, in zombies.txt). Eval 65 (abl -c 32K) runs next, then 66 = the hot_2416 -fit off measurement.
 - 2026-12-08 01:17 eval 65 abl-base-quality (stock args, -c 32K): 41/50 (math 26, code 15), median 79.6 s. abl-best-r4 38/50: 9 flips (6 against, 3 for, sign test p≈0.5). The same stock model flipped code-v2-01 between ncmoe 32 and 34 (540 tok right vs 527 tok wrong). Verdict: noise, no regression. README updated.
 - 01:17 job 66 (hot arms, -fit off) ABORTED by the VRAM guard: ghost 11408 holds 1.75 GB dedicated (it loaded its hot set before the reclaim kill). Needs a reboot before the hot-arm measurement. Ghosts 16704/22996/11408 also hold ~1 GB RAM each.
+
+## 2026-12-08 12:30 — r13 hot arms, attempt 4: driver wedged again
+- Ghosts from 12-07 were gone by 12:13 without a reboot (no llama procs, 0.61 GB VRAM). Runner restarted, job 66 queued.
+- hot_2416 with `-fit off` got past load this time (hot/cold split logged at 0:38) but hung at `sched_reserve` (0:48) and never became healthy in 600 s. Ghost pid 2184 holds 7.34 GB VRAM.
+- Afterwards even `llama-server --help` (Vulkan device init) hangs as a 1-thread ghost (pid 28484): the driver is wedged; reboot needed.
+- Memory picture of the hot arm: Vulkan0 2.58+3.93 GB, Vulkan_Host 0.33+12.71 GB pinned, AND CPU_Mapped 10.99 GB still resident (expert data duplicated: mapped original + host copy). The stock nc28 config pins 14.1 GB Vulkan_Host without trouble, so pinned size alone is not the cause; the duplicated 11 GB mapping is the obvious difference.
+- r13_sweep idle-VRAM guard fixed: it slept 4.5 s and read lab.Monitor defaults (0.0 GB / 99 GB). Now waits up to 60 s for a real sample, aborts if none.
+- Decision: stop hardware probing of the hot-experts build until the patch is fixed (drop the CPU_Mapped duplicate after the split; handle hot plans in the fit dry run). Every failed probe costs a reboot.
+
+## 2026-12-08 — reboot approved by user
+- One-shot HKCU RunOnce `LabResume` -> tools/resume_after_reboot.ps1: starts Orca at next sign-in, waits for runtime ready, then `orca agent send` wakes the lab chat. Log: runs/resume_after_reboot.log. Auto-login is off, so it fires when the user signs in.
+- After resume: dispatch Antigravity for the hot-experts patch fix (drop CPU_Mapped duplicate after split; fit dry run).
+
+## 2026-12-08 17:20 — after reboot: r14 fix in, dense requant rq5 rejected
+- RunOnce resume did not fire (user started Orca by hand); entry removed. Reboot 13:19, VRAM clean, runner restarted.
+- Antigravity r14 (ctx_<id>) root-caused the hot-experts hang: `qwen4exp.cpp:1255` used graph `n_tokens` (2048) instead of `cur->ne[1]` after `crop_before_nextn` on layer 39 -> `GGML_ASSERT` at ggml.c:3875 in sched_reserve (both the fit dry run and -fit off). abort() with 7.3 GB live Vulkan allocations wedged the driver. Fixed + CPU-only parity tests (max logit diff 2.7e-7). CORRECTION to 12:30 entry: CPU_Mapped 10987 MiB is the PLE table (same as stock), not duplicated experts. Build: C:\llm\builds\antigravity-r14-hotexperts (R14-REPORT.md). Expected hot_2416: ~8.9 GB dedicated.
+- Dense requant (Extensa idea): tools/requant_types.py pins every tensor to its type except dense targets.
+  - rq5 (Q8_0->Q5_K, output Q6_K->Q5_K, attn_qkv_gate Q5_K->Q4_K): -451 MiB on disk, dedicated 10.32 vs 11.07 GB at nc28.
+    KLD 0.0629, top-1 89.88%, PPL ratio 1.012 vs saved IQ4_XS logits. Noise floor (unchanged IQ4_XS through the same job): KLD 0.000000, top-1 99.98%. As bad as Q3_K_XL (0.066). REJECTED.
+  - rq6 (Q8_0->Q6_K only, -191 MiB) queued (74 quantize, 75 KLD). With hot experts any freed MiB becomes hot experts, so a small trim can still pay.
+- Queue: 72 rq5-nc27 speed (value of one more GPU layer), 73 r14 hot sweep (flag_off parity + hot_2416/2816/3072, default -fit).
+
+## 2026-12-08 17:30 — r14 hot-expert sweep: fix works, balanced hot sets REJECTED
+| arm | c1 | p4k | p16k | VRAM ded/shared | greedy |
+|---|---|---|---|---|---|
+| flag_off (nc28) | 23.02 | 309* | 645 | 10.63/12.25 | 6/6 |
+| hot_2416 | 17.23 | 487 | 640 | 9.79/13.32 | 0/6 |
+| hot_2816 | 17.87 | 493 | 638 | 10.42/12.69 | 0/6 |
+| hot_3072 | 17.68 | 496 | 649 | 10.82/12.28 | 0/6 |
+(*flag_off 4K = first-request warm-up.) All arms loaded with default -fit: no hang, no ghost. The r14 fix is confirmed.
+Absolute decode is ~10% below yesterday (post-reboot apps: other desktop apps); the comparison is within one session.
+- Balanced hot sets give all 40 layers a CPU cold path (the 12 GPU-only layers now sync with the CPU every token): -25% decode, flat from 2816 to 3072 -> overhead-bound, not coverage-bound. REJECT.
+- rq5 nc27 (quality-rejected weights) decoded 25.3 vs nc28 23.95: one more GPU layer is worth about +5%.
+- Next: Antigravity r15 (ctx_<id>, CPU only): hybrid hot sets in layers 0..27 only (keep 28..39 full GPU), budgets 256/384/512, coverage + per-layer overhead analysis, r15_sweep.py.
+
+## 2026-12-08 17:55 — dense requant closed; r16 overlap fix in progress
+- rq6 (only Q8_0->Q6_K, 302 tensors, -191 MiB; log shows no other conversion): KLD 0.0403, top-1 91.88%, PPL ratio 1.004 (noise floor 0.000 / 99.98%). Even the mildest dense trim moves the model a lot; the dense Q8_0 tensors (hyper-connection injects, SSM out, shared experts, attention) are sensitive. Backlog item "requantize dense tensors" CLOSED: REJECT. Files in C:\llm\qwen4\UD-IQ4_XS-rq5 / -rq6 can be deleted (~60 GB).
+- R15 (Antigravity) hybrid hot sets for layers 0..27: held-out coverage 20.3/26.3/31.3% at 256/384/512 experts. It found a scheduler bug (ggml-backend.cpp:1839,1911): split layers never get the r9_split_before overlap (r14 hot logs: 82 splits/token = 0/40 layers overlapped), so hot_moe+shexp sit on the critical path. Break-even coverage ~41-59% as built, ~15-22% once fixed. Split layers also add ~190-240 MiB compute VRAM, so only hyb_256 fits today.
+- R16 (Antigravity, ctx_<id>, CPU only): fix the overlap bug, shrink the compute delta, parity + split-count checks, r16_sweep.py (flag_off, hyb_256, hyb_384).
+
+- 2026-12-08 17:54: job 76 (ledger names best-r5-codeedit / -ngram) ran on the OLD runner code, i.e. the standard 6-prompt panel, NOT the code-edit panel. Code-edit A/B = job 77 with names best-r5-ce / best-r5-ce-ngram (lab.py prompts_file).
+
+## 2026-12-08 18:17 — MTP + ngram-mod: +125% on code edits
+- lab.py: optional config key `prompts_file` swaps the bench panel for one run (evals/codeedit-prompts.json: 2 prompts that embed a real ~1-1.8K-token source file and ask for the whole file back with a small edit).
+- Code-edit A/B (77): best-r5-ce 27.42 / best-r5-ce-ngram **61.87** / 27.59 -> +124.9% (rename edit 74-77 tok/s, acceptance 0.90, mean draft len 57; docstring edit 35-50 tok/s, acceptance 0.56-0.71). Lossless (target-verified). Harness: ACCEPT?-REPEAT -> repeat queued (79).
+- Standard panel (76, old runner code): 25.20 / 24.77 / 25.92 -> -3.1% REJECT on general prompts. Clean re-run queued (80) to see whether that cost is real.
+- R16 (Antigravity): overlap fix + compute -439..-587 MiB, CPU parity OK; sweep (78) running: flag_off, hyb_256, hyb_384.
+
+## 2026-12-08 18:24 — r16 hybrid sweep: hot experts CLOSED
+| arm | c1 | p4k | p16k | VRAM ded/shared | greedy |
+|---|---|---|---|---|---|
+| flag_off (nc28) | 23.63 | 317* | 646 | 10.63/12.25 | 6/6 |
+| hyb_256 (layers 0..27) | 20.70 | 457 | 607 | 10.85/11.81 | 0/6 |
+| hyb_384 | 20.76 | 461 | 610 | 11.05/11.61 | 0/6 |
+- Overlap fix halved the penalty (-25% -> -12%), VRAM matched Antigravity's projection (10.84/11.05), but decode is flat from 256 to 384 hot experts: still overhead-bound (extra GET_ROWS/MUL_MAT_ID dispatches per split layer, CPU MUL_MAT_ID setup on all cold experts). Coverage cannot win at the VRAM we have. Backlog item 1 (hot-expert cache, static and dynamic LRFU) CLOSED: REJECT. Builds kept: antigravity-r14/r16-hotexperts.
+
+## 2026-12-08 18:46 — MTP + ngram-mod confirmed: candidate best-r6
+- Code-edit repeat (79): 27.51 / **61.41** / 27.67 -> +122.6% (first run +124.9%).
+- Standard panel, clean configs (80): best-r5 26.05 / best-r5-ngram 26.13 / 25.99 -> +0.4% NOISE. The -3.1% of job 76 was noise. Prefill 549/708 and VRAM 10.77/12.30 identical.
+- So `--spec-type draft-mtp,ngram-mod` costs nothing on general prompts and more than doubles code edits. Queued: 81 gate (120K) vs best-r5 greedy, 82 quality v2 eval. If both pass -> best-r6 + run-qwen4.ps1 + README/Semai.
+- 18:52 gate (81) best-r5-ngram: PASS. Greedy 6/6 identical to best-r5's gate reference (gate-antigravity-r10-combined-greedy.json; the --compare name lookup missed it). Needles 3/3 at 64K and 120K, prefill 727/698, decode 25.3/25.0, VRAM 11.06/12.66 GB. Quality v2 eval (82) running.
+
+## 2026-12-08 20:34 — best-r5-ngram quality v2: 37/50 vs best-r5 41/50 -> NOT promoted
+- code 13/20 (best-r5 14), math 24/30 (27). Flips: 4 lost (code-v2-06, math 2024II-10, 2025I-07 (hit the 16K cap), 2025II-07), 0 won; sign test p=0.125. 26/50 answers token-identical. Other classic-model runs on v2: 40-41. So likely a small real cost, not noise.
+- Mechanism hypothesis: ngram-mod drafts up to 64 tokens are verified in big batches that use the batched (prefill) matmul kernels instead of the decode mat-vec path: systematic numeric change over long reasoning chains. Greedy 256-token gate outputs were identical, so the effect only shows over long generations.
+- Test queued (83): drafts capped at 16 (--spec-ngram-mod-n-max 16). If it returns to 40-41 with two-way flips, the capped profile is safe; check its code-edit speed after.
+- Until then: best-r5 stays the default. MTP+ngram is a documented opt-in for code editing (+122%).
+
+## 2026-12-08 22:11 — ngram quality: probable ~2-point cost -> opt-in only
+- best-r5-ngram16 (drafts <=16): 39/50 (code 14, math 25); lost c06, c07, m2024II-10, m2025II-07; won c05, c20 (p=0.69).
+- Fragility table over classic v2 runs: c06, m2024II-10, c05, c20 flip in non-ngram runs too (loop variants). m2025II-07 is right in all 4 non-ngram runs and wrong in both ngram runs. Non-ngram mean 40.75 (40-41), ngram 37 / 39 (mean 38).
+- Verdict: not proven, but a probable ~2/50 cost; with the quality-first rule, best-r5 stays the default. MTP+ngram-mod = opt-in profile for code editing (+122% there), caveat documented.
