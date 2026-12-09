@@ -13,12 +13,21 @@ A fast model that gives bad answers is useless, so every speed change is also ch
 
 ## Speed and quality at a glance
 
-| Model | Setup | Decode (tok/s) | Prefill 4K | Prefill 16K | Quality (eval v2) |
-|---|---|---:|---:|---:|---:|
-| Qwen4-35B-A3B UD-IQ4_XS | stock llama.cpp b12987 | 21.4 | 495 | 280 | 41/50 (82%) |
-| Qwen4-35B-A3B UD-IQ4_XS | **best-r5** | **26.4** (+23%) | **547** (+11%) | **710** (+154%) | **41/50** (82%) |
-| Abliterated UD-Q4_K_M | stock llama.cpp b12987 | 18.6 | 306 | 189 | 41/50 (82%)¹ |
-| Abliterated UD-Q4_K_M | **abl-best-r4** | **26.4** (+42%) | **481** (+57%) | **562** (+197%) | 38/50 (76%) |
+| Model | Setup | Decode (tok/s) | Prefill 4K | Prefill 16K | Quality (eval v2) | Median answer |
+|---|---|---:|---:|---:|---:|---:|
+| Qwen4-35B-A3B UD-IQ4_XS | stock llama.cpp b12987 | 21.4 | 495 | 280 | 41/50 (82%) | 74.5 s |
+| Qwen4-35B-A3B UD-IQ4_XS | best-r5 | 26.4 (+23%) | 547 (+11%) | 710 (+154%) | 41/50 (82%) | 47.1 s |
+| Qwen4-35B-A3B UD-IQ4_XS | **best-r6** (best-r5 + low reasoning effort) | **26.4** (+23%) | **547** (+11%) | **710** (+154%) | **46/50** (92%) | **34.2 s** (−54%) |
+| Abliterated UD-Q4_K_M | stock llama.cpp b12987 | 18.6 | 306 | 189 | 41/50 (82%)¹ | — |
+| Abliterated UD-Q4_K_M | abl-best-r4 | 26.4 (+42%) | 481 (+57%) | 562 (+197%) | 38/50 (76%) | 79.1 s |
+| Abliterated UD-Q4_K_M | **abl-best-r5** (abl-best-r4 + low reasoning effort) | **26.4** (+42%) | **481** (+57%) | **562** (+197%) | **45/50** (90%) | **34.4 s** |
+
+**Low reasoning effort is the biggest quality and latency win.** The chat template accepts a reasoning effort
+(`xhigh`, `high`, `low`, `off`) and defaults to `high`, which only adds the system line "Reasoning effort is set to high."
+At `low` (`llama-server --reasoning-effort low`) the model thinks about 28% less and answers better: classic 41 → 46/50
+(5 problems gained, none lost), abliterated 38 → 45/50 (8 gained, 1 lost, sign test p = 0.04), and the saturated
+40-item eval v1 goes from 38 to 40/40. At `high` the model overthinks: several answers ran into the 16K-token cap.
+`xhigh` changed nothing (39/50, noise). Decode and prefill are unchanged, since only the prompt differs.
 
 Eval v2 has 50 problems: 30 AIME 2024/25 math problems and 20 hard coding tasks. Greedy, thinking on,
 16K-token budget. Same score before and after the speed work: stock 41/50 (math 29/30, code 12/20) vs best-r5 41/50 (math 27/30, code 14/20),
@@ -64,8 +73,12 @@ crashed with a GPU timeout. Now it completes without spilling into shared memory
 | Looped layers 12-27, T=3 | 39/40 | 41/50 | no gain, slower |
 | best-r5 + n-gram drafting (`ngram-mod`) | — | 37/50 | probable small cost, opt-in only |
 | same, drafts capped at 16 tokens | — | 39/50 | probable small cost, opt-in only |
-
-Next for quality: reasoning budget, sampler settings and a better quant at the same size (GSQ-RCO 3.25 bpw).
+| **reasoning effort `low`** | **40/40** | **46/50** | **adopted (best-r6)**; median answer −27% |
+| reasoning effort `xhigh` | — | 39/50 | noise, no change in length |
+| thinking budget 8192 tokens, then forced answer | — | 41/50 | same score, caps runaway answers (mean −11%) |
+| thinking budget 4096 tokens | — | 37/50 | too tight: loses 4 hard math problems |
+| sampling temp 1.0 / top-p 0.95 / top-k 20 instead of greedy | — | 39/50 | noise, but answers 40% longer |
+| GSQ-RCO IQ3_XXS (3.25 bpw, `--n-cpu-moe 22`) | — | 43/50 | noise; decode 18.9 tok/s (−27%): 3-bit experts dequantize slowly on the CPU |
 
 ## Opt-in: code-edit profile
 

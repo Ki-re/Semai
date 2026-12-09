@@ -364,7 +364,7 @@ def build_prompt(item):
     )
 
 
-def chat(server, model, prompt, max_tokens, timeout_s):
+def chat(server, model, prompt, max_tokens, timeout_s, extra=None):
     body = {
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
@@ -375,6 +375,7 @@ def chat(server, model, prompt, max_tokens, timeout_s):
         "seed": 42,
         "chat_template_kwargs": {"enable_thinking": True},
     }
+    body.update(extra or {})  # config "eval_body": sampler / reasoning-budget overrides
     request = urllib.request.Request(
         server + "/v1/chat/completions",
         data=json.dumps(body).encode("utf-8"),
@@ -560,7 +561,8 @@ def main(argv=None):
         "dataset_version": dataset_path.stem,
         "started_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "thinking": True,
-        "temperature": 0.0,
+        "temperature": cfg.get("eval_body", {}).get("temperature", 0.0),
+        "eval_body": cfg.get("eval_body"),
         "seed": 42,
         "max_tokens": args.max_tokens,
         "total": len(items),
@@ -605,6 +607,7 @@ def main(argv=None):
                             build_prompt(item),
                             args.max_tokens,
                             args.request_timeout_s,
+                            cfg.get("eval_body"),
                         )
                         item_result.update(
                             prompt_tokens=completion["prompt_tokens"],

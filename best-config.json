@@ -1,7 +1,14 @@
 {
- "config": "configs/best-r5.json",
+ "config": "configs/best-r6.json",
  "c1_decode": 26.4,
  "prefill_4096": 547.1,
  "prefill_16384": 710.2,
- "since": "2026-12-06T04:54"
+ "quality_v2": "46/50 (best-r5 41/50)",
+ "median_answer_s": 34.2,
+ "since": "2026-12-09T09:05",
+ "abliterated": {
+  "config": "configs/abl-best-r5.json",
+  "quality_v2": "45/50 (abl-best-r4 38/50)",
+  "median_answer_s": 34.4
+ }
 }

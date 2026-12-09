@@ -620,3 +620,24 @@ Absolute decode is ~10% below yesterday (post-reboot apps: other desktop apps); 
 - best-r5-ngram16 (drafts <=16): 39/50 (code 14, math 25); lost c06, c07, m2024II-10, m2025II-07; won c05, c20 (p=0.69).
 - Fragility table over classic v2 runs: c06, m2024II-10, c05, c20 flip in non-ngram runs too (loop variants). m2025II-07 is right in all 4 non-ngram runs and wrong in both ngram runs. Non-ngram mean 40.75 (40-41), ngram 37 / 39 (mean 38).
 - Verdict: not proven, but a probable ~2/50 cost; with the quality-first rule, best-r5 stays the default. MTP+ngram-mod = opt-in profile for code editing (+122% there), caveat documented.
+
+## 2026-12-08 22:50 — user OK for the rest of the backlog
+- Branch Q evals queued (quality_eval.py now takes config `eval_body`, merged into each request): 85 `--reasoning-budget 8192` (+forced-answer message), 86 budget 4096, 87 the user's real sampler (temp 1.0/top-p 0.95/top-k 20, seed 42), 88 reasoning_effort=xhigh, 89 reasoning_effort=low (template default is high). Budget flag verified inert below the budget (code-v2-01 identical, 574 tokens).
+- GSQ-RCO is public: ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF. Downloaded IQ3_XXS (15.54 GB; experts 12.0 GB vs our 17.2 GB, mostly IQ3_S + IQ2) + ngram table Q8_0 (21.76 GB, linked as shard 2) to C:\llm\gsq. Card: IQ3_XXS = 100.2% of BF16 task avg at reasoning_effort xhigh; includes Qwen's updated (2026-12-07) MTP layer at Q4_K. Speed smokes queued at ncmoe 24/22/20 (85a-c).
+- Driver A/B: no known Adrenalin/Vulkan regression or fix for RDNA2 found -> skipped (blind, hard-to-reverse change). DFlash2: already rejected twice. Power plan: done (no gain). HAGS currently OFF (HwSchMode=1): A/B with ON after the evals (needs a reboot).
+
+## 2026-12-09 00:30 — GSQ speed: REJECT for speed; rb8k neutral
+- GSQ-RCO IQ3_XXS with best-r5 args: nc24 17.94 (10.66 GB), nc22 18.90 (11.25 GB, p4k 581, p16k 752), nc20 20.89 (11.61 GB, prefill collapsed to 423/454 = spill). best-r5 ~26. CPU dequant of IQ3_S/IQ2 experts is slower than IQ4_XS (same as r7). Quality eval queued (90) at nc22 in case it is a slower-but-better option.
+- best-r5-rb8k: 41/50 (code 15, math 26) = best-r5. Mean wall/item 115.6 -> 102.7 s. Median wall not comparable (overlapped the GSQ download).
+- best-r5-rb4k: 37/50 (math 23): loses 4 hard math items (2024II-05, 2025I-07, 2025II-05, 2025II-15), wins none; mean wall 74 s. Too tight. rb8k (41/50, worst case capped) is the sweet spot. tools/qcompare.py compares runs vs best-r5.
+- best-r5-samp (temp 1.0/top-p 0.95/top-k 20, seed 42): 39/50 (code 14, math 25), 6 lost / 4 won (p=0.75, noise), but median tokens 1272 -> 1792 and median wall 47 -> 65 s. Sampling is not better than greedy here, and slower.
+- best-r5-effort-xhigh: 39/50 (5 lost / 3 won, p=0.73, noise); median tokens 1303 vs 1272: effort barely changes behaviour on this set.
+
+## 2026-12-09 05:56 — reasoning_effort=low: 46/50 AND faster
+- best-r5-effort-low: **46/50** (code 18, math 28) vs best-r5 41/50 (default effort high). Won 5 (code-v2-01, -05, -15, -20, math 2024I-06), lost 0, p=0.062. Median tokens 1272 -> 920, median wall 47.1 -> 34.2 s (-27%), mean wall 115.6 -> 71.1 s (-38%).
+- Mechanism: the template only adds the system line "Reasoning effort is set to low." The model was trained on it; at default "high" it overthinks (several 16K-cap runaways).
+- Confirmation queued: 91 v1 set (40 items) with low; 92 abliterated abl-best-r4 with low on v2 (vs 38/50). Server flag `--reasoning-effort low` exists in the build -> one-line change in run-qwen4.ps1 if confirmed.
+- 07:45 GSQ-RCO IQ3_XXS nc22: 43/50 (code 16, math 27), 5 won / 3 lost (p=0.73), median wall 54 s (slower decode). Not worth -27% decode. GSQ CLOSED. Caution: 4 of low-effort's 5 wins (c01, c15, c20, m2024I-06) also flip in GSQ and other runs (fragile items); confirmation runs 91/92 decide.
+- 07:53 v1 confirmation: best-r5-effort-low 40/40 (all earlier runs 38-39/40), median tokens 318 -> 228, median wall 13.1 -> 8.7 s.
+- 08:53 abliterated confirmation: abl-best-r4-effort-low 45/50 (code 17, math 28) vs 38/50; won 8, lost 1 (p=0.039); median wall 79 -> 34 s, mean 177 -> 70 s. CONFIRMED on both models and both sets. New configs best-r6 / abl-best-r5 = + `--reasoning-effort low`; 93 checks that the server flag equals the per-request kwarg (v1 must reproduce 40/40, median 228 tokens).
+- 09:05 server flag check (93): best-r6 (server `--reasoning-effort low`, no request kwarg) on v1 = 40/40 with all 40 token counts identical to the per-request run. PROMOTED: best-r6 / abl-best-r5. run-qwen4.ps1 and run-qwen4-abliterated.ps1 now pass `--reasoning-effort low` (backups *.bak-20261209). Decode/prefill unchanged (prompt-side change only).

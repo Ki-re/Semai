@@ -9,6 +9,8 @@
 # 120K prompts no longer hit the 2 s GPU timeout; KMP_BLOCKTIME=1 => +5.8% decode. Old build: .\llama\
 # 2026-12-05 best-r3: draft KV q4_0 + draft ubatch 256 frees ~1.1 GB VRAM -> --n-cpu-moe 28 (+4.1% decode, 23.3 tok/s).
 # 2026-12-05 best-r4: hwpipe build (CPU/GPU overlap in prefill) => prefill 4K +10%, 16K 724 tok/s; greedy identical.
+# 2026-12-09 best-r6: --reasoning-effort low (template default is high) => hard eval 41 -> 46/50, median answer time -27%.
+# Per request you can still send chat_template_kwargs {"reasoning_effort": "high"|"xhigh"} for problems that need long thinking.
 $env:KMP_BLOCKTIME = "1"
 # 2026-12-06 best-r5: combined build (prefill overlap without spill + decode overlap + review fixes) => ~26 tok/s decode, 11.1 GB VRAM.
 # 2026-12-08 opt-in code-edit profile: --spec-type draft-mtp,ngram-mod => returning a file with small edits 27 -> 61 tok/s
@@ -22,4 +24,4 @@ $env:KMP_BLOCKTIME = "1"
   --spec-type draft-mtp --spec-draft-n-max 1 -ctkd q4_0 -ctvd q4_0 --spec-draft-n-ubatch 256 `
   -c 131072 -fa on --jinja -np 1 -ctk q4_0 -ctv q4_0 -b 2048 -ub 2048 -t 6 `
   --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 --presence-penalty 0.0 --repeat-penalty 1.0 `
-  --reasoning on --host 127.0.0.1 --port 8080 @args
+  --reasoning on --reasoning-effort low --host 127.0.0.1 --port 8080 @args
