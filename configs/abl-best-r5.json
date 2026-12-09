@@ -62,7 +62,9 @@
   "--repeat-penalty",
   "1.0",
   "--reasoning-effort",
-  "low"
+  "low",
+  "--chat-template-file",
+  "C:/llm/templates/qwen4-effort-default.jinja"
  ],
  "reps": 3,
  "prefill_lengths": [
@@ -72,5 +74,5 @@
  "env": {
   "KMP_BLOCKTIME": "1"
  },
- "note": "abl-best-r5: abl-best-r4 + --reasoning-effort low (server default). Eval v2: classic 41->46/50, abliterated 38->45/50; median answer time -27%/-57%."
+ "note": "abl-best-r5: abl-best-r4 + --reasoning-effort low (server default) + chat template patched so enable_thinking=false no longer errors against it (templates/, tools/check_template.py). Eval v2: classic 41->46/50, abliterated 38->45/50; median answer time -27%/-57%."
 }

@@ -12,4 +12,4 @@ $env:KMP_BLOCKTIME = "1"
   --spec-type draft-mtp --spec-draft-n-max 1 -ctkd q4_0 -ctvd q4_0 --spec-draft-n-ubatch 64 `
   -c 131072 -fa on --jinja -np 1 -ctk q4_0 -ctv q4_0 -b 1536 -ub 1536 -t 6 `
   --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 --presence-penalty 0.0 --repeat-penalty 1.0 `
-  --reasoning on --reasoning-effort low --host 127.0.0.1 --port 8080 @args
+  --reasoning on --reasoning-effort low --chat-template-file C:/llm/templates/qwen4-effort-default.jinja --host 127.0.0.1 --port 8080 @args

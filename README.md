@@ -13,6 +13,16 @@ A fast model that gives bad answers is useless, so every speed change is also ch
 
 ## Speed and quality at a glance
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/chart-gains-dark.svg">
+  <img alt="Gain over stock llama.cpp: decode +23% / +42%, prefill 4K +11% / +57%, prefill 16K +154% / +197%" src="assets/chart-gains-light.svg" width="820">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/chart-quality-dark.svg">
+  <img alt="Eval v2 score and median answer time: best-r6 46/50 in 34 s, abl-best-r5 45/50 in 34 s" src="assets/chart-quality-light.svg" width="820">
+</picture>
+
 | Model | Setup | Decode (tok/s) | Prefill 4K | Prefill 16K | Quality (eval v2) | Median answer |
 |---|---|---:|---:|---:|---:|---:|
 | Qwen4-35B-A3B UD-IQ4_XS | stock llama.cpp b12987 | 21.4 | 495 | 280 | 41/50 (82%) | 74.5 s |
@@ -28,6 +38,10 @@ At `low` (`llama-server --reasoning-effort low`) the model thinks about 28% less
 (5 problems gained, none lost), abliterated 38 → 45/50 (8 gained, 1 lost, sign test p = 0.04), and the saturated
 40-item eval v1 goes from 38 to 40/40. At `high` the model overthinks: several answers ran into the 16K-token cap.
 `xhigh` changed nothing (39/50, noise). Decode and prefill are unchanged, since only the prompt differs.
+One catch: with a server-wide effort set, the stock template rejects any request that turns thinking off
+(`enable_thinking: false` raises "Conflicting thinking settings", HTTP 500). The launchers therefore load
+`templates/qwen4-effort-default.jinja` with `--chat-template-file`. It is the model's own template minus that one check,
+so turning thinking off wins. `tools/check_template.py` shows every request the original accepts renders byte-identical.
 
 Eval v2 has 50 problems: 30 AIME 2024/25 math problems and 20 hard coding tasks. Greedy, thinking on,
 16K-token budget. Same score before and after the speed work: stock 41/50 (math 29/30, code 12/20) vs best-r5 41/50 (math 27/30, code 14/20),
@@ -43,6 +57,11 @@ All numbers are at 128K context, 1 client, with the same prompts. Before the wor
 crashed with a GPU timeout. Now it completes without spilling into shared memory.
 
 ## Progression
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/chart-decode-dark.svg">
+  <img alt="Decode tok/s per round: classic 21.4 to 26.4, abliterated 18.6 to 26.4" src="assets/chart-decode-light.svg" width="820">
+</picture>
 
 ### Qwen4-35B-A3B UD-IQ4_XS
 
@@ -65,6 +84,11 @@ crashed with a GPU timeout. Now it completes without spilling into shared memory
 | abl-r4 | combined build, ubatch 1536 | **26.4** | **481** | **562** |
 
 ## Quality experiments
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/chart-experiments-dark.svg">
+  <img alt="Eval v2 score per quality experiment; only low reasoning effort (46/50) beats the 41/50 reference" src="assets/chart-experiments-light.svg" width="820">
+</picture>
 
 | Config | Eval v1 (40, saturated) | Eval v2 (50) | Verdict |
 |---|---:|---:|---|

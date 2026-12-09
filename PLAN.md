@@ -641,3 +641,24 @@ Absolute decode is ~10% below yesterday (post-reboot apps: other desktop apps); 
 - 07:53 v1 confirmation: best-r5-effort-low 40/40 (all earlier runs 38-39/40), median tokens 318 -> 228, median wall 13.1 -> 8.7 s.
 - 08:53 abliterated confirmation: abl-best-r4-effort-low 45/50 (code 17, math 28) vs 38/50; won 8, lost 1 (p=0.039); median wall 79 -> 34 s, mean 177 -> 70 s. CONFIRMED on both models and both sets. New configs best-r6 / abl-best-r5 = + `--reasoning-effort low`; 93 checks that the server flag equals the per-request kwarg (v1 must reproduce 40/40, median 228 tokens).
 - 09:05 server flag check (93): best-r6 (server `--reasoning-effort low`, no request kwarg) on v1 = 40/40 with all 40 token counts identical to the per-request run. PROMOTED: best-r6 / abl-best-r5. run-qwen4.ps1 and run-qwen4-abliterated.ps1 now pass `--reasoning-effort low` (backups *.bak-20261209). Decode/prefill unchanged (prompt-side change only).
+
+## 2026-12-09 — best-r6 regression: `--reasoning-effort low` vs `enable_thinking=false`
+
+- HAGS-off baseline (jobs 94a/b) failed with HTTP 500. The Qwen4 chat template raises
+  "Conflicting thinking settings: enable_thinking=false with reasoning_effort=low" when a
+  client turns thinking off while the server default effort is `low`. vendor_bench (and any
+  client sending `chat_template_kwargs.enable_thinking=false`) broke under best-r6/abl-best-r5.
+- Fix: `templates/qwen4-effort-default.jinja` = embedded template (identical in both GGUFs,
+  saved as `templates/qwen4-original.jinja`) minus that one raise, so thinking-off wins and
+  renders effort `off`. `tools/check_template.py` proves every combination the original
+  accepts renders byte-identical; the old conflict case renders as plain thinking-off.
+- Added `--chat-template-file C:/llm/templates/qwen4-effort-default.jinja` to best-r6,
+  abl-best-r5 and both launch scripts. Re-verify: jobs 95a/b/c (speed), 96 (quality v1).
+- Re-verify results: speed best-r6 25.48 / 25.62 tok/s (best-r5 yesterday 26.05 / 25.99; VRAM in use +0.14 GB,
+  likely ambient), prefill 548 / 710 unchanged; abl-best-r5 26.42. Quality v1 40/40, mean completion 325.95 tokens =
+  identical to the run before the template change. HTTP 500 gone. These two best-r6 runs are the HAGS-off baseline.
+- Job 96 server pid 9752 became a 1-thread ghost after the eval (holds no VRAM); added to zombies.txt, the HAGS reboot clears it.
+- README: 4 charts (tools/readme_charts.py -> Semai/assets/chart-*-{light,dark}.svg), dataviz palette validated both modes.
+- Reviewed A-z-i-z-z/qwen4-strata-studio: WebUI on the Strata engine (CUDA). Nothing portable to llama.cpp (sampling =
+  our rejected temp-1.0 run; MTP acceptance no better than ours). Lead: Strata ships a Windows rdna2 (gfx1030/1031)
+  HIP package, untested on Windows; no Qwen4-on-AMD data. Awaiting user go to trial it. Keep C:\llm\gsq (Strata needs it).
